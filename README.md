@@ -19,6 +19,8 @@ independent verifier confirms the relevant evidence and tests pass.
   and replans.
 - Atomic checkpoints, action journaling, process ownership, and recovery of
   safely reconcilable interrupted work.
+- Failure-isolated, normalized JSONL telemetry and execution manifests
+  with explicit measurement provenance and recovery continuity.
 - A deterministic provider for repeatable demos and an optional local Ollama
   provider for structured model-backed planning and execution.
 
@@ -89,6 +91,7 @@ Repository inspection --> Planner --> versioned active plan
 | `MEAManager` | Selects the current requirement and bounds persistent rounds. |
 | `ReplanningController` | Classifies execution outcomes and permits bounded retry or replanning within one round. |
 | `StateStore` and recovery module | Persist verified progress, checkpoints, action journals, and task ownership locks. |
+| `TelemetryCollector` | Appends failure-isolated, versioned JSONL lifecycle events and execution manifests. |
 
 ### Completion and recovery guarantees
 
@@ -107,6 +110,64 @@ Repository inspection --> Planner --> versioned active plan
   reconciled.
 - Ownership is task-scoped and process-level. On Windows it uses `msvcrt`
   byte-range locking; nested acquisition is permitted only on the owning thread.
+
+## Telemetry and Instrumentation
+
+AdaLongHorizon collects failure-isolated, normalized observational telemetry
+alongside the runtime without altering planning, execution, verification,
+replanning, or recovery decisions.
+
+### Persistence layout and event model
+
+Telemetry is stored independently from task state under:
+
+- `.agent-state/telemetry/executions/<execution_id>/events.jsonl`
+- `.agent-state/telemetry/executions/<execution_id>/manifest.json`
+
+Each `RunEvent` record is versioned (`schema_version: 1`) and carries:
+
+- `task_id`, `execution_id`, `segment_id`, `event_id`
+- `sequence_number` (contiguous `1..N` across segments of an execution)
+- `timestamp_utc` (UTC wall-clock timestamp) and `elapsed_ms` (monotonic
+  `perf_counter()` duration)
+- `round_number` (when applicable) and `payload`
+
+Lifecycle events include `execution_started`, `round_started`,
+`planning_completed`, `llm_invocation_completed`, `tool_action_started`,
+`tool_action_completed`, `checkpoint_created`, `replanning_completed`,
+`verification_completed`, `recovery_started`, `recovery_completed`,
+`round_completed`, and `execution_completed`.
+
+### Recovery continuity and provenance
+
+- **Execution and segment identity:** `execution_id` identifies the logical
+  execution and is persisted in `RecoveryCheckpoint.telemetry_execution_id`.
+  Each process/collector instantiation creates a fresh `segment_id`, and
+  `TelemetryCollector` resumes `sequence_number` from the last valid persisted
+  record in `events.jsonl`.
+- **Measurement provenance:** Token and timing payloads distinguish
+  `provider_reported`, `locally_measured`, `estimated`, and `unavailable`
+  values so estimated counts are never conflated with provider-reported usage.
+- **Failure isolation:** JSONL appends call `flush()` and `os.fsync()`. On
+  resume, an incomplete trailing record is ignored without rewriting history,
+  while a malformed non-final record marks the collector incomplete. Any I/O or
+  manifest write failure is captured on the collector (`incomplete=True`,
+  `telemetry_errors`) and never propagates into agent control decisions.
+
+### Known limitations
+
+- `TelemetryCollector` is **not** independently general-purpose multi-writer
+  safe. Shared execution telemetry relies on task-scoped single-writer
+  ownership (`StateStore.task_lock`) held by `Orchestrator.run_persistent()`,
+  `Orchestrator.recover()`, and `Orchestrator.resume()`. (In standalone
+  `Orchestrator.run()`, `execution_started` is emitted immediately before
+  `task_lock` acquisition using a fresh `execution_id` not yet written to any
+  checkpoint.)
+- Monetary cost accounting is not yet established.
+- Estimated token usage must not be confused with provider-reported usage.
+- Telemetry persistence failures may leave incomplete records or missing
+  manifests when underlying storage is unavailable.
+- Instrumentation overhead has not yet been comprehensively benchmarked.
 
 ## Demos
 
@@ -171,8 +232,8 @@ py -m pytest -q
 ```
 
 The suite covers planner and executor validation, final verifier authority,
-persistent state, replanning boundaries, and checkpoint, journal, recovery,
-and task-ownership behavior.
+persistent state, replanning boundaries, checkpoint/journal/recovery and task-ownership
+behavior, and normalized telemetry persistence and failure isolation.
 
 ## Project layout
 
@@ -186,6 +247,7 @@ agent/
   replanning.py        bounded replanning control
   recovery.py          checkpoint and journal reconciliation
   state/               persistent progress, checkpoints, and locks
+  telemetry/           event logger and normalized telemetry collector
   tools/               repository and command adapters
 tests/
   unit/                isolated component tests

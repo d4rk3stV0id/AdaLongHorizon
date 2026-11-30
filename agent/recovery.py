@@ -54,13 +54,14 @@ def repository_identity(root: str, baseline_commit: str | None) -> str:
 
 
 def checkpoint_runtime(store: StateStore, state: TaskState, repository_id: str,
-                       observation: dict, journal_position: int, persistent_task_id: str | None = None) -> None:
+                       observation: dict, journal_position: int, persistent_task_id: str | None = None,
+                       telemetry_execution_id: str | None = None) -> None:
     store.save_recovery_checkpoint(RecoveryCheckpoint(
         StoreVersion, state.task_id, repository_id, journal_position, state.to_dict(), observation,
         replanning_state={
             "outcomes": state.transient.get("execution_outcomes", []),
             "history": state.transient.get("replan_history", []),
-        }, persistent_task_id=persistent_task_id,
+        }, persistent_task_id=persistent_task_id, telemetry_execution_id=telemetry_execution_id,
     ))
 
 

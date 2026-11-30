@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import PurePosixPath, PureWindowsPath
@@ -378,13 +378,35 @@ class TaskState:
 
 @dataclass
 class RunEvent:
+    """Versioned, normalized observational event.
+
+    The defaulted identity fields retain compatibility with pre-M6 JSONL
+    records, while new records are always produced by TelemetryCollector.
+    """
     task_id: str
     event_type: str
     payload: dict[str, Any] = field(default_factory=dict)
     timestamp: str = field(default_factory=utc_now)
+    schema_version: int = 1
+    event_id: str | None = None
+    execution_id: str | None = None
+    segment_id: str | None = None
+    sequence_number: int | None = None
+    elapsed_ms: float | None = None
+    round_number: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        value = asdict(self)
+        value["timestamp_utc"] = value["timestamp"]
+        return value
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "RunEvent":
+        data = dict(value)
+        if "timestamp_utc" in data:
+            data["timestamp"] = data.pop("timestamp_utc")
+        allowed = {item.name for item in fields(cls)}
+        return cls(**{key: item for key, item in data.items() if key in allowed})
 
 
 # ---------------------------------------------------------------------------
@@ -456,6 +478,7 @@ class RecoveryCheckpoint:
     repository_observation: dict[str, Any]
     replanning_state: dict[str, Any] = field(default_factory=dict)
     persistent_task_id: str | None = None
+    telemetry_execution_id: str | None = None
     created_at: str = field(default_factory=utc_now)
 
 

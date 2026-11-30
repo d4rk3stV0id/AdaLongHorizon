@@ -87,6 +87,22 @@ def test_orchestrator_full_task_run_completed(git_repo: Path):
     assert event_types == expected_sequence
 
 
+def test_orchestrator_writes_normalized_observational_telemetry(git_repo: Path):
+    (git_repo / "pyproject.toml").write_text("", encoding="utf-8")
+    state, _ = Orchestrator(AgentConfig(workspace=str(git_repo)), DeterministicProvider()).run(
+        IssueSpec("Add normalize_whitespace", "Add a function to normalize whitespace in strings and tests",
+                  acceptance_criteria=["function exists", "pytest passes"]),
+    )
+    manifests = list((git_repo / ".agent-state" / "telemetry" / "executions").glob("*/manifest.json"))
+    assert len(manifests) == 1
+    manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+    rows = [json.loads(line) for line in manifests[0].with_name("events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert manifest["task_id"] == state.task_id
+    assert [row["sequence_number"] for row in rows] == list(range(1, len(rows) + 1))
+    assert {"execution_started", "planning_completed", "tool_action_started", "tool_action_completed",
+            "verification_completed", "checkpoint_created", "execution_completed"} <= {row["event_type"] for row in rows}
+
+
 def test_orchestrator_budget_exhaustion_terminates_cleanly(git_repo: Path):
     """Verify that budget exhaustion cleanly transitions to BUDGET_EXHAUSTED."""
     (git_repo / "pyproject.toml").write_text("", encoding="utf-8")
