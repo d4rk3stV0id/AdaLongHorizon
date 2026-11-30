@@ -32,6 +32,7 @@ from .state.progress import (
 from .verifier import Verifier
 from .telemetry.logger import EventLogger
 from .tools.repository import RepositoryAdapter
+from .telemetry import TelemetryCollector
 
 
 class Orchestrator:
@@ -54,6 +55,7 @@ class Orchestrator:
         self.verifier = Verifier()
         self.manager = MEAManager()
         self.last_run_trace: RunTrace | None = None
+        self._last_recovery_telemetry: TelemetryCollector | None = None
 
     def run(
         self, issue: IssueSpec, budget: BudgetLedger | None = None,
@@ -61,23 +63,31 @@ class Orchestrator:
         requirement_checks: dict[str, list[str]] | None = None,
         round_id: int = 1,
         contract: BoundedExecutionContract | None = None,
+        telemetry: TelemetryCollector | None = None,
     ) -> tuple[TaskState, ObservationBundle]:
         task_id = uuid4().hex
+        created_telemetry = telemetry is None
+        collector = telemetry or TelemetryCollector(
+            self.store.root, persistent_state.task_id if persistent_state is not None else task_id,
+            metadata={"provider": self.config.provider, "model": self.config.llm_model},
+        )
+        if created_telemetry:
+            collector.emit("execution_started", {"provider": self.config.provider}, round_number=round_id)
         with self.store.task_lock(task_id):
             if persistent_state is None:
                 return self._run_with_ownership(
-                    issue, budget, persistent_state, requirement_checks, round_id, contract, task_id,
+                    issue, budget, persistent_state, requirement_checks, round_id, contract, task_id, collector,
                 )
             with self.store.task_lock(persistent_state.task_id):
                 return self._run_with_ownership(
-                    issue, budget, persistent_state, requirement_checks, round_id, contract, task_id,
+                    issue, budget, persistent_state, requirement_checks, round_id, contract, task_id, collector,
                 )
 
     def _run_with_ownership(
         self, issue: IssueSpec, budget: BudgetLedger | None,
         persistent_state: PersistentTaskState | None,
         requirement_checks: dict[str, list[str]] | None, round_id: int,
-        contract: BoundedExecutionContract | None, task_id: str,
+        contract: BoundedExecutionContract | None, task_id: str, telemetry: TelemetryCollector,
     ) -> tuple[TaskState, ObservationBundle]:
         state = TaskState(
             issue,
@@ -96,18 +106,27 @@ class Orchestrator:
 
             # --- PLANNING ---
             state.transition(Lifecycle.PLANNING)
+            planning_started = perf_counter()
             state.plan = self.planner.create_plan(
                 issue, snapshot, state, state.budget, persistent_state=persistent_state,
                 contract=contract,
             )
+            planning_payload = {"success": True,
+                "local_duration_ms": round((perf_counter() - planning_started) * 1000, 3),
+                "duration_source": "locally_measured"}
+            telemetry.emit("planning_completed", planning_payload, round_number=round_id)
+            if self.config.provider == "ollama":
+                telemetry.emit("llm_invocation_completed", {"role": "planning", **planning_payload,
+                    "usage": state.transient.get("last_llm_usage")}, round_number=round_id)
             if contract is not None:
                 state.plan.requirement_ids = list(contract.requirement_ids)
             recovery_id = repository_identity(snapshot.root, snapshot.baseline_commit)
             journal = RecoveryJournal(self.store, state.task_id, recovery_id)
             checkpoint_runtime(
                 self.store, state, recovery_id, state.transient["checkpoint"], journal.sequence,
-                persistent_state.task_id if persistent_state is not None else None,
+                persistent_state.task_id if persistent_state is not None else None, telemetry.execution_id,
             )
+            telemetry.emit("checkpoint_created", {"journal_position": journal.sequence}, round_number=round_id)
             self._save_event(state, "plan_created", {
                 "steps": [s.step_id for s in state.plan.steps],
                 "llm_usage": state.transient.get("last_llm_usage"),
@@ -117,14 +136,18 @@ class Orchestrator:
                 state, snapshot, obs, recovery_id, journal,
                 persistent_state=persistent_state,
                 requirement_checks=requirement_checks,
-                round_id=round_id, contract=contract,
+                round_id=round_id, contract=contract, telemetry=telemetry,
             )
         except Exception as exc:
+            if state.status == Lifecycle.PLANNING and self.config.provider == "ollama":
+                telemetry.emit("llm_invocation_completed", {"role": "planning", "success": False,
+                    "token_measurement_source": "unavailable", "error": type(exc).__name__}, round_number=round_id)
             state.transient["error"] = str(exc)
             terminal = {Lifecycle.COMPLETED, Lifecycle.BLOCKED, Lifecycle.FAILED, Lifecycle.BUDGET_EXHAUSTED}
             if state.status not in terminal:
                 state.transition(Lifecycle.FAILED)
             obs.notes.append(f"{type(exc).__name__}: {exc}")
+            telemetry.emit("execution_completed", {"status": state.status.value, "error": type(exc).__name__}, round_number=round_id)
             self._save_event(state, "task_finished", {
                 "status": state.status.value,
                 "error": state.transient.get("error"),
@@ -143,7 +166,7 @@ class Orchestrator:
         persistent_state: PersistentTaskState | None = None,
         requirement_checks: dict[str, list[str]] | None = None,
         round_id: int = 1,
-        contract: BoundedExecutionContract | None = None,
+        contract: BoundedExecutionContract | None = None, telemetry: TelemetryCollector | None = None,
     ) -> tuple[TaskState, ObservationBundle]:
         try:
             # Seed obs.execution_records from recovered records if any
@@ -162,7 +185,7 @@ class Orchestrator:
             # --- EXECUTING ---
             if state.status != Lifecycle.EXECUTING:
                 state.transition(Lifecycle.EXECUTING)
-            executor = Executor(self.repository, self.provider, journal=journal)
+            executor = Executor(self.repository, self.provider, journal=journal, telemetry=telemetry, round_number=round_id)
             replanning = ReplanningController(self.config, self.verifier, state=state)
             while executor.eligible_step(state):
                 before_records = len(obs.execution_records)
@@ -185,8 +208,9 @@ class Orchestrator:
                 })
                 checkpoint_runtime(
                     self.store, state, recovery_id, self.repository.checkpoint(), journal.sequence,
-                    persistent_state.task_id if persistent_state is not None else None,
+                    persistent_state.task_id if persistent_state is not None else None, telemetry.execution_id if telemetry else None,
                 )
+                if telemetry: telemetry.emit("checkpoint_created", {"journal_position": journal.sequence}, round_number=round_id)
                 if decision == ReplanDecisionKind.CONTINUE and executed:
                     self._save_event(state, "step_executed", {
                         "step": state.transient.get("last_step"),
@@ -203,6 +227,7 @@ class Orchestrator:
                 if decision == ReplanDecisionKind.REPLAN and contract is not None and state.plan is not None:
                     old_plan = state.plan
                     replan_snapshot = self.repository.inspect()
+                    replan_started = perf_counter()
                     try:
                         candidate = self.planner.create_revised_plan(
                             state.issue, replan_snapshot, state, state.budget,
@@ -219,12 +244,19 @@ class Orchestrator:
                         state.transient["replan_history"] = [asdict(item) for item in replanning.history]
                         checkpoint_runtime(
                             self.store, state, recovery_id, self.repository.checkpoint(), journal.sequence,
-                            persistent_state.task_id if persistent_state is not None else None,
+                            persistent_state.task_id if persistent_state is not None else None, telemetry.execution_id if telemetry else None,
                         )
+                        if telemetry: telemetry.emit("checkpoint_created", {"journal_position": journal.sequence}, round_number=round_id)
                         self._save_event(state, "plan_revised", {"version": candidate.version, "reason": candidate.revision_reason})
+                        if telemetry: telemetry.emit("replanning_completed", {"success": True, "version": candidate.version,
+                            "local_duration_ms": round((perf_counter() - replan_started) * 1000, 3), "duration_source": "locally_measured"}, round_number=round_id)
                         continue
                     replanning.reject(old_plan, outcome, "; ".join(errors))
                     state.transient["replan_history"] = [asdict(item) for item in replanning.history]
+                    if telemetry: telemetry.emit("replanning_completed", {"success": False,
+                        "error": "; ".join(errors)[:500],
+                        "local_duration_ms": round((perf_counter() - replan_started) * 1000, 3),
+                        "duration_source": "locally_measured"}, round_number=round_id)
                 if error is not None:
                     state.transient["error"] = f"{type(error).__name__}: {error}"
                 obs.notes.append(f"Execution stopped: {outcome.kind.value}: {outcome.detail}")
@@ -233,17 +265,21 @@ class Orchestrator:
 
             # --- VERIFYING ---
             state.transition(Lifecycle.VERIFYING)
+            verification_started = perf_counter()
             test_command = snapshot.test_command or ["pytest", "-q"]
             state.budget.record("tool")
             test_result = self.repository.run_command(test_command, timeout=state.budget.command_timeout_seconds)
             obs.results.append(test_result)
             verification = self.verifier.verify(self.repository, obs.execution_records, test_result)
+            if telemetry: telemetry.emit("verification_completed", {"status": verification.status.value,
+                "failure_count": len(verification.failures), "local_duration_ms": round((perf_counter() - verification_started) * 1000, 3), "duration_source": "locally_measured"}, round_number=round_id)
             obs.audit_result = verification
             state.transient["verification_result"] = verification.to_dict()
             checkpoint_runtime(
                 self.store, state, recovery_id, self.repository.checkpoint(), journal.sequence,
-                persistent_state.task_id if persistent_state is not None else None,
+                persistent_state.task_id if persistent_state is not None else None, telemetry.execution_id if telemetry else None,
             )
+            if telemetry: telemetry.emit("checkpoint_created", {"journal_position": journal.sequence}, round_number=round_id)
             obs.notes.append(f"Independent verification: {verification.status.value}.")
             if verification.failures:
                 obs.notes.extend(verification.failures)
@@ -287,6 +323,7 @@ class Orchestrator:
             "llm_usage": state.transient.get("last_llm_usage"),
             "verification_result": state.transient.get("verification_result"),
         })
+        if telemetry: telemetry.emit("execution_completed", {"status": state.status.value}, round_number=round_id)
         return state, obs
 
     def recover(self, task_id: str) -> TaskState:
@@ -296,10 +333,25 @@ class Orchestrator:
 
     def _recover_with_ownership(self, task_id: str) -> TaskState:
         snapshot = self.repository.inspect()
-        state = reconcile_recovery(
-            self.store, self.verifier, self.repository, task_id,
-            repository_identity(snapshot.root, snapshot.baseline_commit),
-        )
+        recovery_id = repository_identity(snapshot.root, snapshot.baseline_commit)
+        checkpoint, _ = self.store.load_recovery_checkpoint(task_id, recovery_id)
+        telemetry = TelemetryCollector(self.store.root, checkpoint.persistent_task_id or task_id,
+            execution_id=checkpoint.telemetry_execution_id,
+            metadata={"provider": self.config.provider, "model": self.config.llm_model})
+        telemetry.emit("recovery_started", {"runtime_task_id": task_id})
+        started = perf_counter()
+        try:
+            state = reconcile_recovery(
+                self.store, self.verifier, self.repository, task_id, recovery_id,
+            )
+        except Exception as exc:
+            telemetry.emit("recovery_completed", {"success": False, "error": type(exc).__name__,
+                "local_duration_ms": round((perf_counter() - started) * 1000, 3),
+                "duration_source": "locally_measured"})
+            raise
+        telemetry.emit("recovery_completed", {"success": True,
+            "local_duration_ms": round((perf_counter() - started) * 1000, 3), "duration_source": "locally_measured"})
+        self._last_recovery_telemetry = telemetry
         self._save_event(state, "recovery_reconciled", state.transient.get("recovery", {}))
         return state
 
@@ -322,7 +374,7 @@ class Orchestrator:
                 state, snapshot, obs, recovery_id, journal,
                 persistent_state=persistent_state,
                 requirement_checks=requirement_checks,
-                round_id=round_id, contract=contract,
+                round_id=round_id, contract=contract, telemetry=self._last_recovery_telemetry,
             )
 
     def run_persistent_round(
@@ -358,13 +410,16 @@ class Orchestrator:
         self.last_run_trace = None
         shared_budget = budget or BudgetLedger(command_timeout_seconds=self.config.command_timeout_seconds)
         run_id = uuid4().hex
+        telemetry = TelemetryCollector(self.store.root, task_id,
+            metadata={"provider": self.config.provider, "model": self.config.llm_model})
+        telemetry.emit("execution_started", {"provider": self.config.provider})
         progress = create_progress_state(task_id, issue)
         self.store.save_progress(progress)
         # Hold the durable task ownership across every M3 runtime round.
         with self.store.task_lock(task_id):
-            return self._run_persistent_rounds(issue, shared_budget, progress, task_id, run_started, run_id)
+            return self._run_persistent_rounds(issue, shared_budget, progress, task_id, run_started, run_id, telemetry)
 
-    def _run_persistent_rounds(self, issue, shared_budget, progress, task_id, run_started, run_id):
+    def _run_persistent_rounds(self, issue, shared_budget, progress, task_id, run_started, run_id, telemetry):
         rounds: list[tuple[TaskState, ObservationBundle]] = []
         while True:
             decision = self.manager.decide(
@@ -383,6 +438,7 @@ class Orchestrator:
                 self.store.save_progress(progress)
                 break
             started = perf_counter()
+            telemetry.emit("round_started", {"pending_requirements": sum(item.status.value == "pending" for item in progress.requirements)}, round_number=contract.round_id)
             previously_completed = {
                 item.requirement_id for item in progress.requirements
                 if item.status.value == "completed"
@@ -395,7 +451,7 @@ class Orchestrator:
             tools_before = shared_budget.tool_actions
             state, observations = self.run(
                 contract.to_issue(progress.issue), shared_budget, persistent_state=progress,
-                round_id=contract.round_id, contract=contract,
+                round_id=contract.round_id, contract=contract, telemetry=telemetry,
             )
             rounds.append((state, observations))
             verification = observations.audit_result
@@ -449,6 +505,10 @@ class Orchestrator:
             trace.pending_requirement_ids = pending_ids_before
             trace.newly_verified_requirements = newly_verified
             trace.final_outcome = state.status.value.lower()
+            telemetry.emit("round_completed", {"status": state.status.value,
+                "verification_result": verification.status.value,
+                "local_duration_ms": round((perf_counter() - started) * 1000, 3),
+                "duration_source": "locally_measured"}, round_number=contract.round_id)
             trace.revision_history = list(state.transient.get("replan_history", []))
             requirement = next(
                 item for item in progress.requirements
@@ -473,6 +533,7 @@ class Orchestrator:
             verification_result=(progress.rounds[-1].verification_result if progress.rounds else None),
             run_id=run_id,
         )
+        telemetry.emit("execution_completed", {"status": progress.status.value})
         return progress, rounds
 
     def _save_event(self, state: TaskState, event_type: str, payload=None):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, replace
+from time import perf_counter
 from uuid import uuid4
 
 from .errors import BudgetExceeded, RepositoryError
@@ -77,10 +78,13 @@ class Action:
 # ---------------------------------------------------------------------------
 
 class Executor:
-    def __init__(self, repository: RepositoryAdapter, provider: LLMProvider, journal=None):
+    def __init__(self, repository: RepositoryAdapter, provider: LLMProvider, journal=None, telemetry=None,
+                 round_number: int | None = None):
         self.repository = repository
         self.provider = provider
         self.journal = journal
+        self.telemetry = telemetry
+        self.round_number = round_number
 
     def eligible_step(self, state: TaskState) -> PlanStep | None:
         """Return the next step whose dependencies are all completed."""
@@ -150,6 +154,7 @@ class Executor:
         state.budget.record("tokens", max(1, estimate))
 
         # Call provider
+        invocation_started = perf_counter()
         try:
             provider_response = self.provider.propose_action(issue, step, context, state)
         except Exception as exc:
@@ -160,6 +165,10 @@ class Executor:
                 "error": f"{type(exc).__name__}: {exc}",
             }
             self._record_usage(state, usage)
+            self._emit("llm_invocation_completed", {"role": "action", "success": False,
+                "provider": type(self.provider).__name__, "token_measurement_source": "unavailable",
+                "local_duration_ms": round((perf_counter() - invocation_started) * 1000, 3),
+                "error": type(exc).__name__})
             raise
         if isinstance(provider_response, LLMResponse):
             usage = {
@@ -182,6 +191,17 @@ class Executor:
                 output_estimate = max(1, len(json.dumps(provider_response.content, default=str)) // 4)
                 usage["estimated_tokens"] = estimate + output_estimate
             self._record_usage(state, usage)
+            self._emit("llm_invocation_completed", {"role": "action", "success": True,
+                "provider": provider_response.provider, "model": provider_response.model,
+                "usage_available": provider_response.usage_available,
+                "input_tokens": provider_response.prompt_tokens if provider_response.usage_available else None,
+                "output_tokens": provider_response.output_tokens if provider_response.usage_available else None,
+                "total_tokens": provider_response.total_tokens if provider_response.usage_available else None,
+                "token_measurement_source": "provider_reported" if provider_response.usage_available else "estimated",
+                "provider_duration_ms": provider_response.duration_ms,
+                "provider_duration_source": "provider_reported",
+                "local_duration_ms": round((perf_counter() - invocation_started) * 1000, 3),
+                "local_duration_source": "locally_measured"})
             state.transient["last_llm_response"] = {
                 "provider": provider_response.provider,
                 "model": provider_response.model,
@@ -210,6 +230,10 @@ class Executor:
                 "provider": type(self.provider).__name__, "usage_available": False,
                 "estimated_tokens": estimate + output_estimate,
             })
+            self._emit("llm_invocation_completed", {"role": "action", "success": True,
+                "provider": type(self.provider).__name__, "token_measurement_source": "estimated",
+                "local_duration_ms": round((perf_counter() - invocation_started) * 1000, 3),
+                "local_duration_source": "locally_measured"})
             state.budget.record_estimated_tokens(output_estimate)
         action = Action.validate(action_value)
         if action.type != "finish" and action.type != step.action_type:
@@ -233,6 +257,9 @@ class Executor:
             except RepositoryError:
                 pass
         action_id = uuid4().hex
+        action_started = perf_counter()
+        self._emit("tool_action_started", {"action_id": action_id, "step_id": step.step_id,
+            "action_type": action.type, "path": action.path})
         if self.journal is not None:
             # Must succeed before the mutation is permitted.
             self.journal.intent(action_id, state, step, asdict(action), before_content)
@@ -244,9 +271,18 @@ class Executor:
         except Exception as exc:
             if self.journal is not None:
                 self.journal.outcome(action_id, state, "ambiguous", None, step_id=step.step_id)
+            self._emit("tool_action_completed", {"action_id": action_id, "step_id": step.step_id,
+                "action_type": action.type, "success": False, "error": type(exc).__name__,
+                "local_duration_ms": round((perf_counter() - action_started) * 1000, 3),
+                "duration_source": "locally_measured"})
             raise
         if self.journal is not None:
             self.journal.outcome(action_id, state, "succeeded" if result.success else "failed", result, step_id=step.step_id)
+        self._emit("tool_action_completed", {"action_id": action_id, "step_id": step.step_id,
+            "action_type": action.type, "success": result.success, "exit_code": result.exit_code,
+            "timed_out": result.timed_out, "changed_files": result.changed_files,
+            "local_duration_ms": round((perf_counter() - action_started) * 1000, 3),
+            "duration_source": "locally_measured"})
         observations.results.append(result)
         observations.execution_records.append(ExecutionRecord(
             step_id=step.step_id,
@@ -273,6 +309,10 @@ class Executor:
     def _record_usage(state: TaskState, usage: dict) -> None:
         state.transient.setdefault("llm_usage", []).append(usage)
         state.transient["last_llm_usage"] = usage
+
+    def _emit(self, event_type: str, payload: dict) -> None:
+        if self.telemetry is not None:
+            self.telemetry.emit(event_type, payload, round_number=self.round_number)
 
     @staticmethod
     def _evaluate_acceptance(step: PlanStep, result: ToolResult) -> bool:

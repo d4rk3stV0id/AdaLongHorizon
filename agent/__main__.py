@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import tempfile
+import shutil
 from pathlib import Path
 
 from .config import load_config
@@ -15,6 +17,43 @@ from .llm.ollama import OllamaProvider
 from .models import IssueSpec, ObservationBundle, Plan, PlanStep, TaskState
 from .orchestrator import Orchestrator
 from .tools.repository import RepositoryAdapter
+
+
+def _demo_git(args: list[str], cwd: Path) -> None:
+    """Run a real demo Git command and retain full diagnostics on failure."""
+    command = ["git", *args]
+    env = os.environ.copy()
+    # Git's indexed command-line config requires every GIT_CONFIG_VALUE_n.
+    # Some managed launchers inject a partial GIT_CONFIG_* set; keep other
+    # inherited settings while dropping only that malformed override group.
+    if env.get("GIT_CONFIG_COUNT") is not None:
+        try:
+            count = int(env["GIT_CONFIG_COUNT"])
+            valid = count >= 0 and all(
+                f"GIT_CONFIG_KEY_{index}" in env and f"GIT_CONFIG_VALUE_{index}" in env
+                for index in range(count)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            for key in list(env):
+                if key == "GIT_CONFIG_COUNT" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                    env.pop(key, None)
+    result = subprocess.run(command, cwd=cwd, env=env, check=False, capture_output=True, text=True)
+    if result.returncode:
+        version = subprocess.run(["git", "--version"], capture_output=True, text=True, check=False)
+        raise RuntimeError(
+            f"Git command failed: command={command!r}; cwd={cwd.resolve()}; "
+            f"executable={shutil.which('git')!r}; version={version.stdout.strip()!r}; "
+            f"returncode={result.returncode}; stdout={result.stdout!r}; stderr={result.stderr!r}"
+        )
+    return result.stdout
+
+
+def _demo_changed_files(root: Path) -> list[str]:
+    """Read demo workspace status using the same sanitized real Git path."""
+    status = _demo_git(["status", "--porcelain", "--untracked-files=all"], root)
+    return sorted({line[3:].split(" -> ")[-1].replace("\\", "/") for line in status.splitlines() if len(line) >= 4})
 
 
 def demo(task: str = "multiply") -> int:
@@ -31,9 +70,9 @@ def demo(task: str = "multiply") -> int:
             "addopts = '-p no:cacheprovider --basetemp=.pytest_tmp'\n",
             encoding="utf-8",
         )
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        subprocess.run(["git", "config", "user.email", "demo@test.com"], cwd=root, check=True)
-        subprocess.run(["git", "config", "user.name", "Demo"], cwd=root, check=True)
+        _demo_git(["init", "-q"], root)
+        _demo_git(["config", "user.email", "demo@test.com"], root)
+        _demo_git(["config", "user.name", "Demo"], root)
 
         if task == "multiply":
             issue = IssueSpec(
@@ -91,7 +130,7 @@ def demo(task: str = "multiply") -> int:
 def multi_round_demo() -> int:
     """Demonstrate deterministic verified progress across persisted rounds."""
     with tempfile.TemporaryDirectory(
-        prefix="ada-multi-round-demo-", dir=Path.cwd(),
+        prefix="ada-multi-round-demo-",
     ) as directory:
         root = Path(directory)
         (root / "src").mkdir()
@@ -108,11 +147,11 @@ def multi_round_demo() -> int:
             "addopts = '-p no:cacheprovider --basetemp=.pytest_tmp'\n",
             encoding="utf-8",
         )
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        subprocess.run(["git", "config", "user.email", "multi-round-demo@test.com"], cwd=root, check=True)
-        subprocess.run(["git", "config", "user.name", "Multi-Round Demo"], cwd=root, check=True)
-        subprocess.run(["git", "add", "--", "."], cwd=root, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "temporary demo baseline"], cwd=root, check=True)
+        _demo_git(["init", "-q"], root)
+        _demo_git(["config", "user.email", "multi-round-demo@test.com"], root)
+        _demo_git(["config", "user.name", "Multi-Round Demo"], root)
+        _demo_git(["add", "--", "."], root)
+        _demo_git(["commit", "-q", "-m", "temporary demo baseline"], root)
 
         issue = IssueSpec(
             title="Add two independent utilities",
@@ -135,7 +174,7 @@ def multi_round_demo() -> int:
             "src/utils.py", "tests/test_utils.py",
             "src/text_tools.py", "tests/test_text_tools.py",
         ]
-        subprocess.run(["git", "add", "-N", "--", *expected_files], cwd=root, check=True)
+        _demo_git(["add", "-N", "--", *expected_files], root)
         repo = orchestrator.repository
         round_summaries = [
             {
@@ -188,9 +227,9 @@ def multi_round_demo() -> int:
                 "verification_result": trace.verification_result,
                 "final_outcome": trace.final_outcome.upper(),
             },
-            "final_diff": repo.diff(),
+            "final_diff": _demo_git(["diff", "--"], root),
             "changed_files": [
-                path for path in repo.changed_files()
+                path for path in _demo_changed_files(root)
                 if Path(path).parts[0] != ".agent-state"
                 and ".pytest_tmp" not in Path(path).parts
                 and "__pycache__" not in Path(path).parts
@@ -340,11 +379,11 @@ def ollama_demo() -> int:
             "addopts = '-p no:cacheprovider --basetemp=.pytest_tmp'\n",
             encoding="utf-8",
         )
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        subprocess.run(["git", "config", "user.email", "ollama-demo@test.com"], cwd=root, check=True)
-        subprocess.run(["git", "config", "user.name", "Ollama Demo"], cwd=root, check=True)
-        subprocess.run(["git", "add", "--", "."], cwd=root, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "temporary baseline"], cwd=root, check=True)
+        _demo_git(["init", "-q"], root)
+        _demo_git(["config", "user.email", "ollama-demo@test.com"], root)
+        _demo_git(["config", "user.name", "Ollama Demo"], root)
+        _demo_git(["add", "--", "."], root)
+        _demo_git(["commit", "-q", "-m", "temporary baseline"], root)
 
         config = load_config(root)
         config.provider = "ollama"
@@ -406,7 +445,7 @@ def ollama_demo() -> int:
                 "stdout": test_result.stdout.strip(),
                 "stderr": test_result.stderr.strip(),
             },
-            "final_diff": repo.diff(),
+            "final_diff": _demo_git(["diff", "--"], root),
             "changed_files": [
                 path for path in repo.changed_files()
                 if "__pycache__" not in Path(path).parts
@@ -423,7 +462,7 @@ def ollama_demo() -> int:
 def ollama_multi_round_demo() -> int:
     """Run two independently verified persistent rounds using Ollama."""
     with tempfile.TemporaryDirectory(
-        prefix="ada-ollama-multi-round-demo-", dir=Path.cwd(),
+        prefix="ada-ollama-multi-round-demo-",
     ) as directory:
         root = Path(directory)
         (root / "src").mkdir()
@@ -457,11 +496,11 @@ def ollama_multi_round_demo() -> int:
             "addopts = '-p no:cacheprovider --basetemp=.pytest_tmp'\n",
             encoding="utf-8",
         )
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        subprocess.run(["git", "config", "user.email", "ollama-multi-round@test.com"], cwd=root, check=True)
-        subprocess.run(["git", "config", "user.name", "Ollama Multi-Round Demo"], cwd=root, check=True)
-        subprocess.run(["git", "add", "--", "."], cwd=root, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "temporary multi-round baseline"], cwd=root, check=True)
+        _demo_git(["init", "-q"], root)
+        _demo_git(["config", "user.email", "ollama-multi-round@test.com"], root)
+        _demo_git(["config", "user.name", "Ollama Multi-Round Demo"], root)
+        _demo_git(["add", "--", "."], root)
+        _demo_git(["commit", "-q", "-m", "temporary multi-round baseline"], root)
 
         config = load_config(root)
         config.provider = "ollama"
@@ -486,12 +525,10 @@ def ollama_multi_round_demo() -> int:
 
         repo = orchestrator.repository
         if (root / "src" / "multiply.py").is_file():
-            subprocess.run(
-                ["git", "add", "-N", "--", "src/multiply.py"], cwd=root, check=True,
-            )
+            _demo_git(["add", "-N", "--", "src/multiply.py"], root)
         completed_count = sum(item.status.value == "completed" for item in progress.requirements)
         changed_files = [
-            path for path in repo.changed_files()
+            path for path in _demo_changed_files(root)
             if "__pycache__" not in Path(path).parts
             and ".pytest_tmp" not in Path(path).parts
             and Path(path).parts[0] != ".agent-state"
@@ -559,7 +596,7 @@ def ollama_multi_round_demo() -> int:
                 "task_status": progress.status.value.upper(),
             },
             "test_command": ["python", "-m", "pytest", "-q"],
-            "final_diff": repo.diff(),
+            "final_diff": _demo_git(["diff", "--"], root),
             "changed_files": changed_files,
         }
         print(json.dumps(output, indent=2))
