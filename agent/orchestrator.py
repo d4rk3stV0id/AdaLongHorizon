@@ -75,13 +75,17 @@ class Orchestrator:
             collector.emit("execution_started", {"provider": self.config.provider}, round_number=round_id)
         with self.store.task_lock(task_id):
             if persistent_state is None:
-                return self._run_with_ownership(
+                result = self._run_with_ownership(
                     issue, budget, persistent_state, requirement_checks, round_id, contract, task_id, collector,
                 )
-            with self.store.task_lock(persistent_state.task_id):
-                return self._run_with_ownership(
-                    issue, budget, persistent_state, requirement_checks, round_id, contract, task_id, collector,
-                )
+            else:
+                with self.store.task_lock(persistent_state.task_id):
+                    result = self._run_with_ownership(
+                        issue, budget, persistent_state, requirement_checks, round_id, contract, task_id, collector,
+                    )
+            if created_telemetry:
+                collector.write_summary()
+            return result
 
     def _run_with_ownership(
         self, issue: IssueSpec, budget: BudgetLedger | None,
@@ -348,9 +352,11 @@ class Orchestrator:
             telemetry.emit("recovery_completed", {"success": False, "error": type(exc).__name__,
                 "local_duration_ms": round((perf_counter() - started) * 1000, 3),
                 "duration_source": "locally_measured"})
+            telemetry.write_summary()
             raise
         telemetry.emit("recovery_completed", {"success": True,
             "local_duration_ms": round((perf_counter() - started) * 1000, 3), "duration_source": "locally_measured"})
+        telemetry.write_summary()
         self._last_recovery_telemetry = telemetry
         self._save_event(state, "recovery_reconciled", state.transient.get("recovery", {}))
         return state
@@ -370,12 +376,15 @@ class Orchestrator:
             recovery_id = repository_identity(snapshot.root, snapshot.baseline_commit)
             journal = RecoveryJournal(self.store, state.task_id, recovery_id)
             obs = ObservationBundle(state.task_id)
-            return self._execute_and_verify(
+            result = self._execute_and_verify(
                 state, snapshot, obs, recovery_id, journal,
                 persistent_state=persistent_state,
                 requirement_checks=requirement_checks,
                 round_id=round_id, contract=contract, telemetry=self._last_recovery_telemetry,
             )
+            if self._last_recovery_telemetry is not None:
+                self._last_recovery_telemetry.write_summary()
+            return result
 
     def run_persistent_round(
         self,
@@ -534,6 +543,7 @@ class Orchestrator:
             run_id=run_id,
         )
         telemetry.emit("execution_completed", {"status": progress.status.value})
+        telemetry.write_summary()
         return progress, rounds
 
     def _save_event(self, state: TaskState, event_type: str, payload=None):

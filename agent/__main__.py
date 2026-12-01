@@ -39,9 +39,13 @@ def _demo_git(args: list[str], cwd: Path) -> None:
             for key in list(env):
                 if key == "GIT_CONFIG_COUNT" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
                     env.pop(key, None)
-    result = subprocess.run(command, cwd=cwd, env=env, check=False, capture_output=True, text=True)
+    result = subprocess.run(
+        command, cwd=cwd, env=env, check=False, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    )
     if result.returncode:
-        version = subprocess.run(["git", "--version"], capture_output=True, text=True, check=False)
+        version = subprocess.run(
+            ["git", "--version"], capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+        )
         raise RuntimeError(
             f"Git command failed: command={command!r}; cwd={cwd.resolve()}; "
             f"executable={shutil.which('git')!r}; version={version.stdout.strip()!r}; "

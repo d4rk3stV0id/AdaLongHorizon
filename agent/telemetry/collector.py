@@ -24,6 +24,7 @@ class TelemetryCollector:
 
     def __init__(self, state_root: str | Path, task_id: str, execution_id: str | None = None,
                  metadata: dict[str, Any] | None = None):
+        self.state_root = Path(state_root)
         self.task_id = task_id
         self.execution_id = execution_id or uuid4().hex
         self.segment_id = uuid4().hex
@@ -103,6 +104,16 @@ class TelemetryCollector:
         temporary = self.manifest_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(current, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(temporary, self.manifest_path)
+
+    def write_summary(self) -> dict[str, Any] | None:
+        """Persist derived summary.json; never raises or alters agent decisions."""
+        from .summary import write_execution_summary
+
+        summary, error = write_execution_summary(self.state_root, self.execution_id)
+        if error is not None:
+            self.errors.append(f"summary: {error}")
+            return None
+        return summary
 
     def _fail(self, exc: Exception) -> None:
         self.incomplete = True

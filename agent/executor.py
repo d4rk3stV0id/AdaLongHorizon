@@ -198,6 +198,7 @@ class Executor:
                 "output_tokens": provider_response.output_tokens if provider_response.usage_available else None,
                 "total_tokens": provider_response.total_tokens if provider_response.usage_available else None,
                 "token_measurement_source": "provider_reported" if provider_response.usage_available else "estimated",
+                "estimated_tokens": None if provider_response.usage_available else usage.get("estimated_tokens"),
                 "provider_duration_ms": provider_response.duration_ms,
                 "provider_duration_source": "provider_reported",
                 "local_duration_ms": round((perf_counter() - invocation_started) * 1000, 3),
@@ -232,6 +233,7 @@ class Executor:
             })
             self._emit("llm_invocation_completed", {"role": "action", "success": True,
                 "provider": type(self.provider).__name__, "token_measurement_source": "estimated",
+                "estimated_tokens": estimate + output_estimate,
                 "local_duration_ms": round((perf_counter() - invocation_started) * 1000, 3),
                 "local_duration_source": "locally_measured"})
             state.budget.record_estimated_tokens(output_estimate)
