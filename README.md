@@ -123,6 +123,7 @@ Telemetry is stored independently from task state under:
 
 - `.agent-state/telemetry/executions/<execution_id>/events.jsonl`
 - `.agent-state/telemetry/executions/<execution_id>/manifest.json`
+- `.agent-state/telemetry/executions/<execution_id>/summary.json`
 
 Each `RunEvent` record is versioned (`schema_version: 1`) and carries:
 
@@ -153,6 +154,45 @@ Lifecycle events include `execution_started`, `round_started`,
   while a malformed non-final record marks the collector incomplete. Any I/O or
   manifest write failure is captured on the collector (`incomplete=True`,
   `telemetry_errors`) and never propagates into agent control decisions.
+
+### Execution summaries and retrieval
+
+Each execution directory may also contain a derived, versioned `summary.json`
+(`schema_version: 1`) built from `events.jsonl` and `manifest.json`. The JSONL
+event stream remains the underlying source of history; `summary.json` is an
+idempotent, atomically replaced summary for inspection and comparison.
+
+- **Generation:** Summaries are written automatically at run completion,
+  persistent multi-round completion, recovery, and resume boundaries, and can be
+  regenerated on demand via `write_execution_summary(state_root, execution_id)`
+  or `get_execution_summary(..., regenerate=True)`.
+- **Included metrics:** Execution identity (`task_id`, `execution_id`,
+  timestamps, `active_execution_duration_ms`, `elapsed_wall_clock_ms`,
+  `inter_segment_downtime_ms`, status, telemetry completeness),
+  verification-grounded outcome classification (`verified_completion`,
+  `partial_completion`, `blocked`, `budget_exhausted`, `failed`, `interrupted`,
+  `unknown`), activity counts (rounds, planning, replanning, tool actions,
+  verifications, recoveries, checkpoints), resource usage (`llm_calls`, separate
+  `provider_reported_*` and `estimated_tokens`, `provider_call_duration_ms`,
+  `tool_actions`), and ordered `segments`.
+- **Duration semantics:** `active_execution_duration_ms` sums each segment's
+  monotonic `perf_counter()` duration, whereas `elapsed_wall_clock_ms` measures
+  wall-clock time from first event to completion and `inter_segment_downtime_ms`
+  tracks gaps between recovery segments so recovery downtime is never presented
+  as active execution time.
+- **Recovery aggregation:** Multiple process segments sharing an `execution_id`
+  are aggregated into one logical summary while preserving per-segment sequence
+  ranges and deduplicating repeated event IDs or `(sequence_number, segment_id)`
+  pairs. Sequence gaps, missing manifests, missing event streams, malformed
+  records, or missing `segment_id` fields mark telemetry incomplete.
+- **Provenance and failure isolation:** Provider-reported and estimated token
+  counts are never merged into one total, and unavailable metrics remain `None`.
+  Summary persistence failures are isolated and never alter execution or
+  verification outcomes.
+- **Retrieval API:** Inspect summaries programmatically from `agent.telemetry`
+  using `get_execution_summary(state_root, execution_id)`,
+  `list_execution_summaries(state_root)`, and
+  `get_execution_segments(state_root, execution_id)`.
 
 ### Known limitations
 
@@ -247,7 +287,7 @@ agent/
   replanning.py        bounded replanning control
   recovery.py          checkpoint and journal reconciliation
   state/               persistent progress, checkpoints, and locks
-  telemetry/           event logger and normalized telemetry collector
+  telemetry/           event logger, normalized collector, and execution summaries
   tools/               repository and command adapters
 tests/
   unit/                isolated component tests
