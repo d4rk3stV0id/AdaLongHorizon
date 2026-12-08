@@ -103,6 +103,31 @@ def _official_record(report: dict[str, Any] | None, instance_id: Any) -> dict[st
 def _load_evaluation_reports(evaluation_root: Path) -> dict[str, Any]:
     """Load aggregate and per-instance reports from standard SWE-bench layouts."""
     reports: dict[str, Any] = {}
+    # The harness writes one root-level model/run summary in addition to
+    # per-instance report.json files. It is sufficient to grade resolution
+    # even when an instance has an empty patch and no per-instance report.
+    for path in sorted(evaluation_root.glob("*.json")):
+        if path.name.lower() == "report.json":
+            continue
+        try:
+            value = _read_json(path)
+        except ExperimentAnalysisError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        categories = (
+            ("resolved_ids", {"resolved": True, "patch_successfully_applied": True}),
+            ("unresolved_ids", {"resolved": False}),
+            ("error_ids", {"resolved": False}),
+            ("empty_patch_ids", {"resolved": False, "patch_successfully_applied": False}),
+        )
+        for key, record in categories:
+            ids = value.get(key)
+            if isinstance(ids, list):
+                for instance_id in ids:
+                    if isinstance(instance_id, str):
+                        if instance_id not in reports or key == "empty_patch_ids":
+                            reports[instance_id] = dict(record)
     for path in sorted(evaluation_root.rglob("report.json")):
         try:
             value = _read_json(path)
@@ -116,11 +141,11 @@ def _load_evaluation_reports(evaluation_root: Path) -> dict[str, Any]:
                 # SWE-bench stores each instance report beneath its instance directory;
                 # the model directory may be NTFS-escaped and is deliberately ignored.
                 instance_id = path.parent.name
-            reports.setdefault(instance_id, value)
+            reports[instance_id] = value
             continue
         for instance_id, record in value.items():
             if isinstance(instance_id, str) and isinstance(record, dict):
-                reports.setdefault(instance_id, record)
+                reports[instance_id] = record
     return reports
 
 
@@ -495,7 +520,7 @@ def _comparison_markdown(comparison: dict[str, Any]) -> str:
     lines.extend([
         "", "## Paired outcomes", "",
         f"Matched pairs: **{paired['n_matched']}**; both resolved: **{paired['both_resolved']}**; baseline only: **{paired['baseline_only']}**; optimized only: **{paired['optimized_only']}**; neither: **{paired['neither_resolved']}**.",
-        f"Resolution-rate delta (optimized − baseline): **{paired['resolution_rate_delta'] if paired['resolution_rate_delta'] is not None else 'n/a'}**.",
+        f"Resolution-rate delta (optimized - baseline): **{paired['resolution_rate_delta'] if paired['resolution_rate_delta'] is not None else 'n/a'}**.",
         f"Mean token reduction: **{paired['mean_token_reduction_percent'] if paired['mean_token_reduction_percent'] is not None else 'n/a'}%**; 95% bootstrap CI: **{paired['token_reduction_percent_95_ci'] or 'n/a'}**.",
         "", "## Warnings", "",
     ])

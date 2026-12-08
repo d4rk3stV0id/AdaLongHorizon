@@ -80,6 +80,20 @@ def test_plan_schema_is_passed_to_gemini_structured_output():
     assert sent["config"]["thinking_config"]["thinking_level"] == "medium"
 
 
+def test_action_schema_is_passed_to_gemini_structured_output():
+    client = FakeClient(_response())
+    provider = GeminiProvider(client=client)
+    issue = IssueSpec("issue", "description")
+    step = PlanStep("step", "make change")
+    snapshot = RepositorySnapshot(".", [], {}, "clean", None, "clean", None)
+    provider.propose_action(issue, step, snapshot, TaskState(issue))
+    schema = client.models.calls[0]["config"]["response_schema"]
+    assert schema["required"] == ["type"]
+    assert schema["properties"]["type"]["enum"] == ["write_file", "edit_file", "finish"]
+    assert len(schema["anyOf"]) == 3
+    assert all("additionalProperties" not in branch for branch in schema["anyOf"])
+
+
 def test_response_schema_strips_unsupported_additional_properties_recursively():
     client = FakeClient(_response('{"steps":[]}'))
     provider = GeminiProvider(client=client)

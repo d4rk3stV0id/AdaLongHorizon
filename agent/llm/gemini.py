@@ -290,10 +290,10 @@ class GeminiProvider:
     def propose_action(
         self, issue: IssueSpec, step: PlanStep, snapshot: RepositorySnapshot, state: TaskState,
     ) -> LLMResponse:
-        from .ollama import OllamaProvider
+        from .ollama import ACTION_RESPONSE_SCHEMA, OllamaProvider
 
         return self.chat(
-            OllamaProvider.build_action_messages(issue, step, snapshot, state), format="json",
+            OllamaProvider.build_action_messages(issue, step, snapshot, state), format=ACTION_RESPONSE_SCHEMA,
         )
 
     def propose_plan(

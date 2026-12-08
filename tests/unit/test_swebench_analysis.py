@@ -156,6 +156,45 @@ def test_discovers_nested_instance_report_under_escaped_model_directory(tmp_path
     assert row["official_resolved"] is True
 
 
+def test_top_level_empty_patch_summary_marks_trials_graded_and_unresolved(tmp_path):
+    experiment = _write_experiment(tmp_path / "exp", "ollama-check-01-baseline", [
+        {"instance_id": "astropy__astropy-14309"},
+        {"instance_id": "sympy__sympy-20590"},
+    ])
+    evaluation = tmp_path / "eval"
+    evaluation.mkdir()
+    (evaluation / "ollama__qwen3__8b.ollama-check-01-baseline.json").write_text(json.dumps({
+        "resolved_ids": [],
+        "unresolved_ids": [],
+        "empty_patch_ids": ["astropy__astropy-14309", "sympy__sympy-20590"],
+        "error_ids": [],
+    }), encoding="utf-8")
+
+    result = analysis.load_and_validate_experiment(experiment, evaluation)
+    assert all(row["official_graded"] is True for row in result["trials"])
+    assert all(row["official_resolved"] is False for row in result["trials"])
+    assert all(row["patch_successfully_applied"] is False for row in result["trials"])
+    assert all("official_report_missing" not in row["integrity_warnings"] for row in result["trials"])
+    assert analysis._treatment_summary(result)["resolution_rate"] == 0.0
+
+
+def test_per_instance_report_overrides_top_level_summary(tmp_path):
+    experiment = _write_experiment(tmp_path / "exp", "precedence", [
+        {"instance_id": "org__repo-1"},
+    ])
+    evaluation = tmp_path / "eval"
+    aggregate = {"resolved_ids": [], "unresolved_ids": [], "empty_patch_ids": ["org__repo-1"], "error_ids": []}
+    evaluation.mkdir()
+    (evaluation / "model.run.json").write_text(json.dumps(aggregate), encoding="utf-8")
+    report_dir = evaluation / "logs" / "run_evaluation" / "run-1" / "model" / "org__repo-1"
+    report_dir.mkdir(parents=True)
+    (report_dir / "report.json").write_text(json.dumps(_verdict(True)), encoding="utf-8")
+
+    row = analysis.load_and_validate_experiment(experiment, evaluation)["trials"][0]
+    assert row["official_resolved"] is True
+    assert row["patch_successfully_applied"] is True
+
+
 def test_preserves_error_budget_and_ungraded_trials_with_integrity_warnings(tmp_path):
     experiment = _write_experiment(tmp_path / "exp", "optimized", [
         {"instance_id": "org__repo-1", "run_status": "error", "summary": False, "git_dirty": True},
@@ -237,6 +276,9 @@ def test_cli_writes_all_artifacts_and_refuses_existing_output(tmp_path, monkeypa
     assert analysis._main() == 0
     assert json.loads((compare_out / "comparison.json").read_text(encoding="utf-8"))["paired"]["n_matched"] == 1
     assert "Paired outcomes" in (compare_out / "comparison.md").read_text(encoding="utf-8")
+    markdown = (compare_out / "comparison.md").read_text(encoding="utf-8")
+    assert "Resolution-rate delta (optimized - baseline)" in markdown
+    assert "−" not in markdown
 
     with pytest.raises(analysis.ExperimentAnalysisError, match="already contains files"):
         analysis._claim_output_dir(compare_out)

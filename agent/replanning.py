@@ -7,7 +7,7 @@ from enum import StrEnum
 from hashlib import sha256
 import json
 
-from .errors import BudgetExceeded
+from .errors import ActionValidationError, BudgetExceeded
 from .manager import BoundedExecutionContract
 from .models import (
     AgentConfig, ExecutionOutcome, ExecutionOutcomeKind, ExecutionRecord,
@@ -86,6 +86,9 @@ class ReplanningController:
             if isinstance(error, BudgetExceeded):
                 reason = InvalidationReason.BUDGET_EXHAUSTED
                 kind = ExecutionOutcomeKind.TERMINAL_BLOCKER
+            elif isinstance(error, ActionValidationError):
+                return self._outcome(error.step_id, ExecutionOutcomeKind.NO_PROGRESS,
+                                     InvalidationReason.REPEATED_NO_PROGRESS, False, detail)
             elif "permission" in lower:
                 reason = InvalidationReason.PERMISSION_DENIED
                 kind = ExecutionOutcomeKind.TERMINAL_BLOCKER

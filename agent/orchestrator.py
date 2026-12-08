@@ -13,7 +13,7 @@ from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
-from .errors import BudgetExceeded
+from .errors import ActionValidationError, BudgetExceeded
 from .executor import Executor
 from .manager import BoundedExecutionContract, ControlDecisionKind, MEAManager
 from .replanning import ReplanDecisionKind, ReplanningController
@@ -245,6 +245,13 @@ class Orchestrator:
                 try:
                     executed = executor.execute_next(state, snapshot, obs)
                     error = None
+                except ActionValidationError as exc:
+                    executed = False
+                    error = exc
+                    state.transient["last_action_validation_error"] = {
+                        "step_id": exc.step_id,
+                        "message": str(exc),
+                    }
                 except Exception as exc:
                     executed = False
                     error = exc

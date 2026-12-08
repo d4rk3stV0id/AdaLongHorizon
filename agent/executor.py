@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from time import perf_counter
 from uuid import uuid4
 
-from .errors import BudgetExceeded, RepositoryError
+from .errors import ActionValidationError, BudgetExceeded, RepositoryError
 from .llm.base import LLMProvider, LLMResponse
 from .models import (
     ExecutionRecord, ObservationBundle, PLAN_ACTION_TYPES, PlanStep,
@@ -41,36 +41,38 @@ class Action:
 
         Raises ``ValueError`` on malformed input.
         """
+        if not isinstance(value, dict):
+            raise ActionValidationError("action payload must be a JSON object")
         kind = value.get("type")
-        if kind not in ALLOWED_ACTION_TYPES:
-            raise ValueError(f"unknown action type: {kind}")
+        if not isinstance(kind, str) or kind not in ALLOWED_ACTION_TYPES:
+            raise ActionValidationError(f"unknown action type: {kind}")
         if kind == "write_file":
             if not isinstance(value.get("path"), str) or not value["path"]:
-                raise ValueError("write_file action requires a non-empty 'path'")
+                raise ActionValidationError("write_file action requires a non-empty 'path'")
             if not isinstance(value.get("content"), str):
-                raise ValueError("write_file action requires a string 'content'")
+                raise ActionValidationError("write_file action requires a string 'content'")
             return cls(kind, value["path"], value["content"])
         if kind == "edit_file":
             if not isinstance(value.get("path"), str) or not value["path"]:
-                raise ValueError("edit_file action requires a non-empty 'path'")
+                raise ActionValidationError("edit_file action requires a non-empty 'path'")
             edits = value.get("edits")
             if not isinstance(edits, list):
-                raise ValueError("edit_file action 'edits' must be a list")
+                raise ActionValidationError("edit_file action 'edits' must be a list")
             if not edits:
-                raise ValueError("edit_file action requires a non-empty 'edits' list")
+                raise ActionValidationError("edit_file action requires a non-empty 'edits' list")
             normalized_edits: list[dict[str, str]] = []
             for index, edit in enumerate(edits):
                 if not isinstance(edit, dict):
-                    raise ValueError(f"edit_file edit {index} must be an object")
+                    raise ActionValidationError(f"edit_file edit {index} must be an object")
                 if not isinstance(edit.get("old_text"), str) or not edit["old_text"]:
-                    raise ValueError(f"edit_file edit {index} requires a non-empty 'old_text'")
+                    raise ActionValidationError(f"edit_file edit {index} requires a non-empty 'old_text'")
                 if not isinstance(edit.get("new_text"), str):
-                    raise ValueError(f"edit_file edit {index} requires a string 'new_text'")
+                    raise ActionValidationError(f"edit_file edit {index} requires a string 'new_text'")
                 normalized_edits.append({"old_text": edit["old_text"], "new_text": edit["new_text"]})
             return cls(kind, path=value["path"], edits=normalized_edits)
         if kind == "finish":
             return cls(kind, message=str(value.get("message", "")))
-        raise ValueError("provider returned an invalid action schema")
+        raise ActionValidationError("provider returned an invalid action schema")
 
 
 # ---------------------------------------------------------------------------
@@ -245,11 +247,33 @@ class Executor:
                 "local_duration_ms": round((perf_counter() - invocation_started) * 1000, 3),
                 "local_duration_source": "locally_measured"})
             state.budget.record_estimated_tokens(output_estimate)
-        action = Action.validate(action_value)
+        try:
+            action = Action.validate(action_value)
+        except ActionValidationError as exc:
+            failure = ActionValidationError(str(exc), step_id=step.step_id)
+            state.transient.setdefault("action_validation_failures", []).append({
+                "step_id": step.step_id,
+                "error": str(failure),
+                "action_type": action_value.get("type") if isinstance(action_value, dict) else None,
+            })
+            self._emit("action_validation_failed", {
+                "step_id": step.step_id,
+                "error": str(failure),
+                "action_type": action_value.get("type") if isinstance(action_value, dict) else None,
+            })
+            raise failure from exc
         if action.type != "finish" and action.type != step.action_type:
-            raise ValueError(
+            failure = ActionValidationError(
                 f"action type '{action.type}' does not match planned action_type '{step.action_type}'",
+                step_id=step.step_id,
             )
+            state.transient.setdefault("action_validation_failures", []).append({
+                "step_id": step.step_id, "error": str(failure), "action_type": action.type,
+            })
+            self._emit("action_validation_failed", {
+                "step_id": step.step_id, "error": str(failure), "action_type": action.type,
+            })
+            raise failure
         state.transient["last_action"] = asdict(action)
         state.transient.setdefault("generated_actions", []).append(asdict(action))
 

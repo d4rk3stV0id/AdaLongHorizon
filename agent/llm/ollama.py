@@ -17,6 +17,47 @@ from .base import LLMResponse
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _PATH_HINT = re.compile(r"(?<![\w.-])(?:[\w.-]+[\\/])+[\w.-]+(?:\.py|\.toml|\.yml|\.yaml|\.json|\.md)?")
 _STATIC_DOCS = {"readme.md", "contributing.md", "code_of_conduct.md", "license", "license.md"}
+ACTION_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"type": {"type": "string", "enum": ["write_file", "edit_file", "finish"]}},
+    "required": ["type"],
+    "anyOf": [
+        {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": ["write_file"]},
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["type", "path", "content"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": ["edit_file"]},
+                "path": {"type": "string"},
+                "edits": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}},
+                    "required": ["old_text", "new_text"],
+                    "additionalProperties": False,
+                }},
+            },
+            "required": ["type", "path", "edits"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": ["finish"]},
+                "message": {"type": "string"},
+            },
+            "required": ["type", "message"],
+            "additionalProperties": False,
+        },
+    ],
+}
 
 
 def _compact_text(value: Any, limit: int = 1800) -> str:
@@ -424,7 +465,7 @@ class OllamaProvider:
         state: TaskState,
     ) -> LLMResponse:
         """Propose an action for the current step formatted as structured JSON."""
-        return self.chat(self.build_action_messages(issue, step, snapshot, state), format="json")
+        return self.chat(self.build_action_messages(issue, step, snapshot, state), format=ACTION_RESPONSE_SCHEMA)
 
     @staticmethod
     def build_action_messages(

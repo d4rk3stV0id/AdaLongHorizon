@@ -33,6 +33,14 @@ class RepositoryError(RuntimeError):
     """Raised when a repository operation is invalid or unsafe."""
 
 
+class ActionValidationError(ValueError):
+    """A model action could not be parsed or did not match the allowed schema."""
+
+    def __init__(self, message: str, *, step_id: str | None = None):
+        super().__init__(message)
+        self.step_id = step_id
+
+
 class LLMProviderError(RuntimeError):
     """Base error for LLM provider failures."""
 
