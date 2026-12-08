@@ -251,7 +251,7 @@ Install the optional Google SDK and configure Gemini without source changes:
 ```powershell
 py -m pip install -e ".[gemini]"
 $env:ADA_AGENT_PROVIDER = "gemini"
-$env:ADA_LLM_MODEL = "gemini-3.8-flash"
+$env:ADA_LLM_MODEL = "gemini-3.6-flash"
 $env:ADA_GEMINI_THINKING_LEVEL = "medium"
 $env:GEMINI_API_KEY = "<your key>"
 py -m agent llm-smoke-test
@@ -280,8 +280,8 @@ deterministic local demos.
 | `ADA_AGENT_PROVIDER` | `deterministic` | Provider selected by the orchestrator: `ollama` or `gemini` for model-backed execution. |
 | `ADA_OLLAMA_HOST` | `http://localhost:11434` | Ollama HTTP endpoint. |
 | `ADA_OLLAMA_THINK` | `false` | Ollama thinking control; defaults off for backward compatibility. |
-| `ADA_LLM_MODEL` | provider dependent | Defaults to `qwen3:8b` for Ollama or `gemini-3.8-flash` for Gemini. |
-| `ADA_GEMINI_THINKING_LEVEL` | `medium` | Gemini reasoning effort (`low`, `medium`, `high` for Gemini 3.8 Flash). |
+| `ADA_LLM_MODEL` | provider dependent | Defaults to `qwen3:8b` for Ollama or `gemini-3.6-flash` for Gemini. |
+| `ADA_GEMINI_THINKING_LEVEL` | `medium` | Gemini reasoning effort (`low`, `medium`, `high` for Gemini 3.6 Flash). |
 | `GEMINI_API_KEY` | unset | Gemini Developer API key; never stored in run metadata. |
 | `ADA_GEMINI_TIMEOUT` | `120` | Gemini request timeout in seconds; SDK retries are limited to one attempt. |
 | `ADA_ARTIFACTS_DIR` | `<project>/.ada_artifacts` | Root for local runtime, diagnostic, benchmark, and test artifacts. Relative overrides resolve from the project root. |

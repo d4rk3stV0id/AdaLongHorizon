@@ -19,7 +19,7 @@ class GeminiProvider:
 
     def __init__(
         self,
-        model: str = "gemini-3.8-flash",
+        model: str = "gemini-3.6-flash",
         *,
         api_key: str | None = None,
         thinking_level: str = "medium",

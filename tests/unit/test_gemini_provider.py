@@ -50,7 +50,7 @@ def test_successful_structured_response_normalizes_tokens_and_thinking():
     sent = client.models.calls[0]
     assert result.content == {"type": "finish", "message": "done"}
     assert result.provider == "gemini"
-    assert result.model == "gemini-3.8-flash"
+    assert result.model == "gemini-3.6-flash"
     assert (result.prompt_tokens, result.output_tokens, result.total_tokens) == (25, 20, 45)
     assert result.usage_available is True
     assert result.effective_thinking is True

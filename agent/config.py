@@ -11,7 +11,7 @@ from .models import AgentConfig
 
 def load_config(workspace: str | Path = ".") -> AgentConfig:
     provider = os.getenv("ADA_AGENT_PROVIDER", "deterministic")
-    default_model = "gemini-3.8-flash" if provider == "gemini" else "qwen3:8b"
+    default_model = "gemini-3.6-flash" if provider == "gemini" else "qwen3:8b"
     think_value = os.getenv("ADA_OLLAMA_THINK", "false").strip().lower()
     if think_value not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
         raise ValueError("ADA_OLLAMA_THINK must be a boolean value")

@@ -42,7 +42,7 @@ def test_load_config_provider_dependent_model_default(tmp_path):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ADA_LLM_MODEL", None)
             config = load_config(tmp_path)
-    assert config.llm_model == "gemini-3.8-flash"
+    assert config.llm_model == "gemini-3.6-flash"
     assert config.ollama_think is False
 
 
