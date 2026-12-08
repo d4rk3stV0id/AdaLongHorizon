@@ -128,6 +128,22 @@ def test_join_keeps_internal_and_official_verdicts_separate(tmp_path):
     assert "GOLD PATCH" not in json.dumps(result)
 
 
+def test_discovers_nested_instance_report_under_escaped_model_directory(tmp_path):
+    experiment = _write_experiment(tmp_path / "exp", "baseline", [
+        {"instance_id": "org__repo-1"},
+    ])
+    evaluation = tmp_path / "eval"
+    report_dir = (evaluation / "logs" / "run_evaluation" / "run-42"
+                  / "gemini\uf03agemini-3.6-flash" / "org__repo-1")
+    report_dir.mkdir(parents=True)
+    (report_dir / "report.json").write_text(json.dumps(_verdict(True)), encoding="utf-8")
+
+    result = analysis.load_and_validate_experiment(experiment, evaluation)
+    row = result["trials"][0]
+    assert row["official_graded"] is True
+    assert row["official_resolved"] is True
+
+
 def test_preserves_error_budget_and_ungraded_trials_with_integrity_warnings(tmp_path):
     experiment = _write_experiment(tmp_path / "exp", "optimized", [
         {"instance_id": "org__repo-1", "run_status": "error", "summary": False, "git_dirty": True},

@@ -221,6 +221,11 @@ def _safe_config_record(config: AgentConfig) -> dict[str, Any]:
     return value
 
 
+def _filesystem_safe_model_name(value: str) -> str:
+    """Keep harness model labels safe as Windows and WSL2 directory names."""
+    return value.translate(str.maketrans({":": "__", "/": "__", "\\": "__"}))
+
+
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
@@ -330,6 +335,7 @@ def run_swebench_task(
         f"{task_config.provider}:{task_config.llm_model}"
         if task_config.provider != "deterministic" else "deterministic"
     )
+    chosen_model = _filesystem_safe_model_name(chosen_model)
     git_commit, git_dirty = git_provenance()
     manifest: dict[str, Any] = {
         "schema_version": 1,

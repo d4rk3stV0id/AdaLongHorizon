@@ -319,6 +319,12 @@ class OllamaProvider:
             "Plan implementation and test changes separately when both are required. "
             "Return only the object matching the provided JSON Schema."
         )
+        replanning_context = state.transient.get("replanning_context")
+        if replanning_context:
+            user_prompt += (
+                "\n\nReplanning failure and remaining-subgoal context:\n"
+                + json.dumps(replanning_context, ensure_ascii=False, sort_keys=True)
+            )
         budget_context = {
             "remaining_llm_calls": max(0, budget.max_llm_calls - budget.llm_calls),
             "remaining_tool_actions": max(0, budget.max_tool_actions - budget.tool_actions),

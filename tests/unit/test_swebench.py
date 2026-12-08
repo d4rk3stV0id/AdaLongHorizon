@@ -171,11 +171,13 @@ def test_run_task_uses_artifact_defaults_and_keeps_verdicts_separate(tmp_path, g
     prediction = json.loads(result.prediction_path.read_text(encoding="utf-8"))
     assert set(prediction) == {"instance_id", "model_name_or_path", "model_patch"}
     assert prediction["instance_id"] == task.instance_id
+    assert prediction["model_name_or_path"] == "ollama__mock-model"
     assert "new file mode" in prediction["model_patch"]
     assert "src/text_tools.py" in prediction["model_patch"]
     assert "tests/test_text_tools.py" in prediction["model_patch"]
     manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
     assert manifest["base_commit"] == base_commit
+    assert manifest["model_name_or_path"] == "ollama__mock-model"
     assert ["fetch", "--quiet", "--depth", "1", "origin", base_commit] in git_calls
     assert ["checkout", "--quiet", "--detach", "FETCH_HEAD"] in git_calls
     assert manifest["dataset_revision"] == swebench.DEFAULT_SWEBENCH_VERIFIED_REVISION

@@ -395,3 +395,23 @@ def test_propose_plan_uses_json_schema_and_bounded_generation_settings():
     assert "returns product" in prompt
     assert "src/utils.py" in prompt
     assert response.content == {"steps": []}
+
+
+def test_planning_prompt_includes_replanning_context_only_when_present():
+    issue = IssueSpec("Issue", "Original problem")
+    snapshot = RepositorySnapshot(".", ["src/a.py"], {}, "clean", None, "clean", None)
+    state = TaskState(issue)
+    baseline = OllamaProvider.build_plan_messages(issue, snapshot, state, state.budget)
+
+    state.transient["replanning_context"] = {}
+    assert OllamaProvider.build_plan_messages(issue, snapshot, state, state.budget) == baseline
+
+    state.transient["replanning_context"] = {
+        "recent_outcomes": [{"kind": "no_progress", "detail": "pytest failed in test_edge_case"}],
+        "remaining_subgoals": [{"step_id": "fix-edge-case", "objective": "Handle empty input"}],
+    }
+    replanning_messages = OllamaProvider.build_plan_messages(issue, snapshot, state, state.budget)
+    rendered = replanning_messages[1]["content"]
+    assert "Replanning failure and remaining-subgoal context" in rendered
+    assert "pytest failed in test_edge_case" in rendered
+    assert "Handle empty input" in rendered

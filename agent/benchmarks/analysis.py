@@ -99,6 +99,30 @@ def _official_record(report: dict[str, Any] | None, instance_id: Any) -> dict[st
     return value if isinstance(value, dict) else None
 
 
+def _load_evaluation_reports(evaluation_root: Path) -> dict[str, Any]:
+    """Load aggregate and per-instance reports from standard SWE-bench layouts."""
+    reports: dict[str, Any] = {}
+    for path in sorted(evaluation_root.rglob("report.json")):
+        try:
+            value = _read_json(path)
+        except ExperimentAnalysisError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        if isinstance(value.get("resolved"), bool):
+            instance_id = value.get("instance_id")
+            if not isinstance(instance_id, str):
+                # SWE-bench stores each instance report beneath its instance directory;
+                # the model directory may be NTFS-escaped and is deliberately ignored.
+                instance_id = path.parent.name
+            reports.setdefault(instance_id, value)
+            continue
+        for instance_id, record in value.items():
+            if isinstance(instance_id, str) and isinstance(record, dict):
+                reports.setdefault(instance_id, record)
+    return reports
+
+
 def _test_count(report: dict[str, Any] | None, suite: str, result: str) -> int | None:
     if report is None:
         return None
@@ -280,11 +304,7 @@ def load_and_validate_experiment(
     if not isinstance(manifest, dict) or not isinstance(manifest.get("trials"), list):
         raise ExperimentAnalysisError("experiment_manifest.json must contain a trials array")
     eval_root = Path(evaluation_dir).expanduser().resolve() if evaluation_dir is not None else None
-    report: dict[str, Any] | None = None
-    report_path = eval_root / "report.json" if eval_root is not None else None
-    if report_path is not None and report_path.is_file():
-        value = _read_json(report_path)
-        report = value if isinstance(value, dict) else None
+    report = _load_evaluation_reports(eval_root) if eval_root is not None and eval_root.is_dir() else None
     records = [
         _trial_record(root, manifest, entry, report, eval_root is not None)
         for entry in manifest["trials"]

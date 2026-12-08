@@ -21,7 +21,12 @@ class FakeModels:
     def generate_content(self, **kwargs):
         self.calls.append(kwargs)
         if self.error:
-            raise self.error
+            if isinstance(self.error, list):
+                error = self.error.pop(0) if self.error else None
+                if error is not None:
+                    raise error
+            else:
+                raise self.error
         return self.response
 
 
@@ -185,10 +190,54 @@ def test_rate_limit_and_transient_statuses_are_bounded_provider_errors(code):
     error = RuntimeError("sensitive key should not be logged")
     error.code = code
     with pytest.raises(LLMConnectionError) as raised:
-        GeminiProvider(client=FakeClient(error=error)).chat(
+        GeminiProvider(client=FakeClient(error=error), max_retries=0, sleep=lambda _: None).chat(
             [{"role": "user", "content": "Return JSON."}],
         )
     assert "sensitive key" not in str(raised.value)
+
+
+@pytest.mark.parametrize("code", [503, 504])
+def test_transient_server_error_retries_with_bounded_backoff(code):
+    error = RuntimeError("temporary server error")
+    error.code = code
+    client = FakeClient(_response(), error=[error])
+    delays = []
+    provider = GeminiProvider(client=client, sleep=delays.append)
+
+    result = provider.chat([{"role": "user", "content": "Return JSON."}])
+
+    assert result.content == {"type": "finish", "message": "done"}
+    assert len(client.models.calls) == 2
+    assert delays == [2.0]
+
+
+def test_nonretryable_bad_request_fails_without_sleep():
+    error = RuntimeError("invalid request")
+    error.code = 400
+    client = FakeClient(_response(), error=error)
+    delays = []
+    provider = GeminiProvider(client=client, sleep=delays.append)
+
+    with pytest.raises(LLMResponseError, match="HTTP 400"):
+        provider.chat([{"role": "user", "content": "Return JSON."}])
+
+    assert len(client.models.calls) == 1
+    assert delays == []
+
+
+def test_transient_retry_exhaustion_raises_normalized_provider_error():
+    error = RuntimeError("overloaded")
+    error.code = 503
+    client = FakeClient(_response(), error=error)
+    delays = []
+    provider = GeminiProvider(client=client, sleep=delays.append, max_retries=2)
+
+    with pytest.raises(LLMConnectionError, match="503.*3 attempts") as raised:
+        provider.chat([{"role": "user", "content": "Return JSON."}])
+
+    assert len(client.models.calls) == 3
+    assert delays == [2.0, 4.0]
+    assert raised.value.provider_diagnostics["http_code"] == 503
 
 
 def test_http_400_exposes_sanitized_provider_diagnostics_without_prompt_or_key(monkeypatch):

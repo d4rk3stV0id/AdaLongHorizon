@@ -6,8 +6,8 @@ import json
 import os
 import re
 import socket
-from time import perf_counter
-from typing import Any
+from time import perf_counter, sleep as time_sleep
+from typing import Any, Callable
 
 from ..errors import LLMConnectionError, LLMResponseError
 from ..models import BudgetLedger, IssueSpec, PlanStep, RepositorySnapshot, TaskState
@@ -17,6 +17,8 @@ from .base import LLMResponse
 class GeminiProvider:
     """Normalize Gemini structured JSON responses to AdaLongHorizon's LLMResponse."""
 
+    RETRYABLE_HTTP_STATUS_CODES = {429, 503, 504}
+
     def __init__(
         self,
         model: str = "gemini-3.6-flash",
@@ -25,6 +27,10 @@ class GeminiProvider:
         thinking_level: str = "medium",
         timeout: float = 120.0,
         client: Any | None = None,
+        max_retries: int = 2,
+        sleep: Callable[[float], None] | None = None,
+        retry_base_delay: float = 2.0,
+        retry_max_delay: float = 8.0,
     ):
         if not isinstance(model, str) or not model.strip():
             raise ValueError("Gemini model must be a non-empty string")
@@ -32,9 +38,21 @@ class GeminiProvider:
             raise ValueError("Gemini thinking level must be low, medium, or high")
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
             raise ValueError("Gemini timeout must be a positive number of seconds")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError("Gemini max_retries must be a non-negative integer")
+        if (not isinstance(retry_base_delay, (int, float)) or isinstance(retry_base_delay, bool)
+                or retry_base_delay <= 0):
+            raise ValueError("Gemini retry_base_delay must be positive")
+        if (not isinstance(retry_max_delay, (int, float)) or isinstance(retry_max_delay, bool)
+                or retry_max_delay <= 0):
+            raise ValueError("Gemini retry_max_delay must be positive")
         self.model = model.strip()
         self.thinking_level = thinking_level
         self.timeout = timeout
+        self.max_retries = max_retries
+        self.sleep = sleep or time_sleep
+        self.retry_base_delay = float(retry_base_delay)
+        self.retry_max_delay = float(retry_max_delay)
         self.client = client if client is not None else self._make_client(api_key, timeout)
 
     @staticmethod
@@ -126,28 +144,41 @@ class GeminiProvider:
             config["temperature"] = options["temperature"]
 
         started = perf_counter()
-        try:
-            response = self.client.models.generate_content(
-                model=self.model, contents=contents, config=config,
-            )
-        except Exception as exc:
-            code = getattr(exc, "code", None)
-            diagnostics = self._safe_error_diagnostics(exc, messages)
-            if isinstance(code, int) and (code == 429 or code == 408 or code >= 500):
-                label = "rate limited" if code == 429 else "transient API error"
-                raise self._provider_error(LLMConnectionError, f"Gemini API {label} (HTTP {code})", diagnostics) from exc
-            if isinstance(exc, (TimeoutError, socket.timeout, ConnectionError)):
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model, contents=contents, config=config,
+                )
+                break
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                diagnostics = self._safe_error_diagnostics(exc, messages)
+                if isinstance(code, int) and not isinstance(code, bool) and code in self.RETRYABLE_HTTP_STATUS_CODES:
+                    label = "rate limited" if code == 429 else "transient API error"
+                    if attempt < self.max_retries:
+                        delay = min(self.retry_base_delay * (2 ** attempt), self.retry_max_delay)
+                        self.sleep(delay)
+                        continue
+                    raise self._provider_error(
+                        LLMConnectionError, f"Gemini API {label} (HTTP {code}) after {attempt + 1} attempts",
+                        diagnostics,
+                    ) from exc
+                if isinstance(code, int) and not isinstance(code, bool) and (code == 408 or code >= 500):
+                    raise self._provider_error(
+                        LLMConnectionError, f"Gemini API request failed (HTTP {code})", diagnostics,
+                    ) from exc
+                if isinstance(exc, (TimeoutError, socket.timeout, ConnectionError)):
+                    raise self._provider_error(
+                        LLMConnectionError, "Gemini API request timed out or could not connect", diagnostics,
+                    ) from exc
+                if isinstance(code, int) and not isinstance(code, bool):
+                    raise self._provider_error(
+                        LLMResponseError, f"Gemini API rejected the request (HTTP {code})", diagnostics,
+                    ) from exc
+                # Avoid exposing SDK exception text, which may include request details.
                 raise self._provider_error(
-                    LLMConnectionError, "Gemini API request timed out or could not connect", diagnostics,
+                    LLMConnectionError, f"Gemini API request failed ({type(exc).__name__})", diagnostics,
                 ) from exc
-            if isinstance(code, int):
-                raise self._provider_error(
-                    LLMResponseError, f"Gemini API rejected the request (HTTP {code})", diagnostics,
-                ) from exc
-            # Avoid exposing SDK exception text, which may include request details.
-            raise self._provider_error(
-                LLMConnectionError, f"Gemini API request failed ({type(exc).__name__})", diagnostics,
-            ) from exc
 
         try:
             text = self._field(response, "text")
