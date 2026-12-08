@@ -26,11 +26,13 @@ class OllamaProvider:
         model: str = "qwen3:8b",
         timeout: float = 120.0,
         think: bool = False,
+        num_gpu: int = 999,
     ):
         self.host = host.rstrip("/")
         self.model = model
         self.timeout = timeout
         self.think = think
+        self.num_gpu = num_gpu
         self._thinking_supported: bool | None = None
         self._thinking_capability_checked = False
 
@@ -71,13 +73,16 @@ class OllamaProvider:
         thinking_supported = self._check_thinking_capability() if self.think else False
         effective_thinking = self.think and thinking_supported is not False
         url = f"{self.host}/api/chat"
+        request_options = {"temperature": 0.0, "num_gpu": self.num_gpu}
+        if options:
+            request_options.update(options)
         payload = {
             "model": self.model,
             "messages": messages,
             "format": format,
             "stream": False,
             "think": effective_thinking,
-            "options": options or {"temperature": 0.0},
+            "options": request_options,
         }
 
         data = json.dumps(payload).encode("utf-8")

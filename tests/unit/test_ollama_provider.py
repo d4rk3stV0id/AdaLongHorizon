@@ -389,7 +389,7 @@ def test_propose_plan_uses_json_schema_and_bounded_generation_settings():
 
     assert request_body["format"] == schema
     assert request_body["think"] is False
-    assert request_body["options"] == {"temperature": 0.0, "num_predict": 1536}
+    assert request_body["options"] == {"temperature": 0.0, "num_gpu": 999, "num_predict": 1536}
     prompt = request_body["messages"][1]["content"]
     assert "Add multiply(a, b)" in prompt
     assert "returns product" in prompt

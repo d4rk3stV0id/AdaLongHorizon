@@ -101,6 +101,7 @@ def run_planning_diagnostic(
         else:
             active_provider = OllamaProvider(
                 host=config.ollama_host, model=config.llm_model, think=config.ollama_think,
+                num_gpu=config.ollama_num_gpu,
             )
         planner = Planner(active_provider)
         # Exactly one call site; no orchestrator, executor, or action dispatch.

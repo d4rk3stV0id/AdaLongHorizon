@@ -25,6 +25,7 @@ def test_load_config_env_overrides(tmp_path):
         "ADA_AGENT_PROVIDER": "custom_provider",
         "ADA_AGENT_MAX_TOKEN_ESTIMATE": "42000",
         "ADA_OLLAMA_THINK": "true",
+        "ADA_OLLAMA_NUM_GPU": "12",
         "ADA_GEMINI_THINKING_LEVEL": "high",
     }
     with mock.patch.dict(os.environ, env):
@@ -34,6 +35,7 @@ def test_load_config_env_overrides(tmp_path):
         assert config.provider == "custom_provider"
         assert config.max_token_estimate == 42_000
         assert config.ollama_think is True
+        assert config.ollama_num_gpu == 12
         assert config.gemini_thinking_level == "high"
 
 
@@ -65,7 +67,7 @@ def test_orchestrator_selects_ollama_provider_from_config(tmp_path):
     with mock.patch("agent.llm.ollama.OllamaProvider", return_value=provider) as factory:
         orchestrator = Orchestrator(config)
 
-    factory.assert_called_once_with(host="http://ollama.local:11434", model="qwen3:8b", think=False)
+    factory.assert_called_once_with(host="http://ollama.local:11434", model="qwen3:8b", think=False, num_gpu=999)
     assert orchestrator.provider is provider
     assert orchestrator.planner.provider is provider
 

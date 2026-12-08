@@ -595,6 +595,7 @@ class AgentConfig:
     command_timeout_seconds: float = 30.0
     provider: str = "deterministic"
     ollama_host: str = "http://localhost:11434"
+    ollama_num_gpu: int = 999
     llm_model: str = "qwen3:8b"
     ollama_think: bool = False
     gemini_thinking_level: str = "medium"

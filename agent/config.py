@@ -20,6 +20,7 @@ def load_config(workspace: str | Path = ".") -> AgentConfig:
                        command_timeout_seconds=float(os.getenv("ADA_AGENT_COMMAND_TIMEOUT", "30")),
                        provider=provider,
                        ollama_host=os.getenv("ADA_OLLAMA_HOST", "http://localhost:11434"),
+                       ollama_num_gpu=int(os.getenv("ADA_OLLAMA_NUM_GPU", "999")),
                        llm_model=os.getenv("ADA_LLM_MODEL", default_model),
                        ollama_think=think_value in {"true", "1", "yes", "on"},
                        gemini_thinking_level=os.getenv("ADA_GEMINI_THINKING_LEVEL", "medium").strip().lower(),

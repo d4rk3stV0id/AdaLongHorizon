@@ -280,6 +280,7 @@ deterministic local demos.
 | `ADA_AGENT_PROVIDER` | `deterministic` | Provider selected by the orchestrator: `ollama` or `gemini` for model-backed execution. |
 | `ADA_OLLAMA_HOST` | `http://localhost:11434` | Ollama HTTP endpoint. |
 | `ADA_OLLAMA_THINK` | `false` | Ollama thinking control; defaults off for backward compatibility. |
+| `ADA_OLLAMA_NUM_GPU` | `999` | Requests all model layers be offloaded to an available GPU; set `0` to force CPU or a positive layer count to cap offload. |
 | `ADA_LLM_MODEL` | provider dependent | Defaults to `qwen3:8b` for Ollama or `gemini-3.6-flash` for Gemini. |
 | `ADA_GEMINI_THINKING_LEVEL` | `medium` | Gemini reasoning effort (`low`, `medium`, `high` for Gemini 3.6 Flash). |
 | `GEMINI_API_KEY` | unset | Gemini Developer API key; never stored in run metadata. |

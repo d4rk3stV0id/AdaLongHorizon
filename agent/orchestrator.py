@@ -61,6 +61,7 @@ class Orchestrator:
             from .llm.ollama import OllamaProvider
             self.provider = OllamaProvider(
                 host=config.ollama_host, model=config.llm_model, think=config.ollama_think,
+                num_gpu=config.ollama_num_gpu,
             )
         elif config.provider == "gemini":
             from .llm.gemini import GeminiProvider

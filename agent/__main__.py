@@ -256,6 +256,7 @@ def llm_smoke_test() -> int:
     if config.provider == "ollama":
         provider = OllamaProvider(
             host=config.ollama_host, model=config.llm_model, think=config.ollama_think,
+            num_gpu=config.ollama_num_gpu,
         )
         reasoning_config = "enabled" if config.ollama_think else "disabled"
     elif config.provider == "gemini":
