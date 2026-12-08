@@ -86,6 +86,7 @@ def load_swebench_task(
     instance_id: str,
     *,
     revision: str | None = DEFAULT_SWEBENCH_VERIFIED_REVISION,
+    dataset: str = DATASET_ID,
     dataset_loader: Callable[..., Iterable[dict[str, Any]]] | None = None,
 ) -> SWEbenchTask:
     """Load one Verified task through Hugging Face ``datasets`` (lazy optional dependency)."""
@@ -109,7 +110,7 @@ def load_swebench_task(
     )):
         kwargs["cache_dir"] = str(artifact_path("benchmarks", "swebench", "datasets"))
     try:
-        rows = dataset_loader(DATASET_ID, **kwargs)
+        rows = dataset_loader(dataset, **kwargs)
         for row in rows:
             if isinstance(row, dict) and row.get("instance_id") == instance_id:
                 return SWEbenchTask.from_dataset_row(row, dataset_revision=revision)
@@ -130,6 +131,16 @@ def _run_git(args: list[str], *, cwd: Path | None = None, timeout: float = 300.0
             f"Git command failed ({result.returncode}): git {' '.join(args)}\n{result.stderr.strip()}"
         )
     return result.stdout.strip()
+
+
+def git_provenance(cwd: str | Path | None = None) -> tuple[str, bool]:
+    """Return this checkout's HEAD and tracked-file dirty state when available."""
+    try:
+        commit = _run_git(["rev-parse", "HEAD"], cwd=Path(cwd) if cwd is not None else None)
+        status = _run_git(["status", "--porcelain", "--untracked-files=no"], cwd=Path(cwd) if cwd is not None else None)
+    except (SWEbenchIntegrationError, OSError, subprocess.SubprocessError):
+        return "unknown", False
+    return commit or "unknown", bool(status)
 
 
 class IsolatedSWEbenchWorkspace:
@@ -223,6 +234,12 @@ def run_swebench_task(
     *,
     revision: str | None = DEFAULT_SWEBENCH_VERIFIED_REVISION,
     config: AgentConfig | None = None,
+    llm_model: str | None = None,
+    max_token_estimate: int | None = None,
+    max_rounds: int | None = None,
+    max_replans: int | None = None,
+    thinking: bool | str | None = None,
+    dataset: str = DATASET_ID,
     provider: Any | None = None,
     model_name_or_path: str | None = None,
     workspace_parent: str | Path | None = None,
@@ -239,7 +256,7 @@ def run_swebench_task(
     if not isinstance(revision, str) or not revision.strip():
         raise ValueError("revision must be a non-empty dataset revision")
     if isinstance(task, str):
-        task = load_swebench_task(task, revision=revision)
+        task = load_swebench_task(task, revision=revision, dataset=dataset)
     if not isinstance(task, SWEbenchTask):
         raise SWEbenchIntegrationError("task must be a SWEbenchTask or instance_id")
     task = SWEbenchTask.from_dataset_row(
@@ -275,6 +292,34 @@ def run_swebench_task(
     patch_path = artifacts / "model.patch"
     manifest_path = artifacts / "run.json"
     base_config = config or load_config(".")
+    config_updates: dict[str, Any] = {}
+    provider_adapter = provider
+    if isinstance(provider, str):
+        config_updates["provider"] = provider
+        provider_adapter = None
+    if max_token_estimate is not None:
+        config_updates["max_token_estimate"] = max_token_estimate
+    if llm_model is not None:
+        config_updates["llm_model"] = llm_model
+    if max_rounds is not None:
+        config_updates["max_rounds"] = max_rounds
+    if max_replans is not None:
+        config_updates["max_replans"] = max_replans
+    effective_provider = config_updates.get("provider", base_config.provider)
+    if thinking is not None:
+        if effective_provider == "ollama":
+            if isinstance(thinking, bool):
+                config_updates["ollama_think"] = thinking
+            elif isinstance(thinking, str) and thinking.strip().lower() in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+                config_updates["ollama_think"] = thinking.strip().lower() in {"true", "1", "yes", "on"}
+            else:
+                raise ValueError("Ollama thinking must be a boolean value")
+        elif effective_provider == "gemini":
+            if not isinstance(thinking, str) or thinking.strip().lower() not in {"low", "medium", "high"}:
+                raise ValueError("Gemini thinking must be one of: low, medium, high")
+            config_updates["gemini_thinking_level"] = thinking.strip().lower()
+    if config_updates:
+        base_config = replace(base_config, **config_updates)
     task_state_root = artifacts / "agent-state" / task.instance_id
     task_config = replace(
         base_config,
@@ -285,9 +330,10 @@ def run_swebench_task(
         f"{task_config.provider}:{task_config.llm_model}"
         if task_config.provider != "deterministic" else "deterministic"
     )
+    git_commit, git_dirty = git_provenance()
     manifest: dict[str, Any] = {
         "schema_version": 1,
-        "dataset": DATASET_ID,
+        "dataset": dataset,
         "dataset_revision": task.dataset_revision,
         "instance_id": task.instance_id,
         "repo": task.repo,
@@ -298,6 +344,9 @@ def run_swebench_task(
         "internal_verification": {"status": "unavailable", "verified": False},
         "official_verdict": {"status": "pending", "source": None},
         "error": None,
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "budget_enforcement": "post_call_soft_cap",
     }
     patch = ""
     run_status = "failed"
@@ -310,7 +359,7 @@ def run_swebench_task(
             task_config = replace(task_config, workspace=str(repository_path))
             manifest["agent_configuration"] = _safe_config_record(task_config)
             try:
-                orchestrator = orchestrator_factory(task_config, provider=provider)
+                orchestrator = orchestrator_factory(task_config, provider=provider_adapter)
                 progress, rounds = orchestrator.run_persistent(task.to_issue())
                 manifest["agent_task_id"] = progress.task_id
                 run_trace = getattr(orchestrator, "last_run_trace", None)
