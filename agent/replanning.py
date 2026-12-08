@@ -7,6 +7,7 @@ from enum import StrEnum
 from hashlib import sha256
 import json
 
+from .errors import BudgetExceeded
 from .manager import BoundedExecutionContract
 from .models import (
     AgentConfig, ExecutionOutcome, ExecutionOutcomeKind, ExecutionRecord,
@@ -82,8 +83,11 @@ class ReplanningController:
         if error is not None:
             detail = f"{type(error).__name__}: {error}"
             lower = detail.lower()
-            if "permission" in lower or "budget" in lower:
-                reason = InvalidationReason.PERMISSION_DENIED if "permission" in lower else InvalidationReason.BUDGET_EXHAUSTED
+            if isinstance(error, BudgetExceeded):
+                reason = InvalidationReason.BUDGET_EXHAUSTED
+                kind = ExecutionOutcomeKind.TERMINAL_BLOCKER
+            elif "permission" in lower:
+                reason = InvalidationReason.PERMISSION_DENIED
                 kind = ExecutionOutcomeKind.TERMINAL_BLOCKER
             elif "timeout" in lower or "connection" in lower:
                 reason, kind = InvalidationReason.TRANSIENT_TIMEOUT, ExecutionOutcomeKind.RECOVERABLE_FAILURE
@@ -100,6 +104,9 @@ class ReplanningController:
             return self._outcome(record.step_id, ExecutionOutcomeKind.RECOVERABLE_FAILURE,
                                  InvalidationReason.TRANSIENT_TIMEOUT, True, detail)
         lower = detail.lower()
+        if "old_text was not found in target file" in lower:
+            return self._outcome(record.step_id, ExecutionOutcomeKind.PLAN_INVALIDATED,
+                                 InvalidationReason.CONTRADICTED_ASSUMPTION, False, detail)
         if "permission" in lower:
             return self._outcome(record.step_id, ExecutionOutcomeKind.TERMINAL_BLOCKER,
                                  InvalidationReason.PERMISSION_DENIED, False, detail)

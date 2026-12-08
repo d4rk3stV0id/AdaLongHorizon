@@ -12,7 +12,10 @@ class RepositoryAdapter:
     """Bounded filesystem and Git operations behind a small replaceable interface."""
 
     INSTRUCTION_NAMES = ("AGENTS.md", "README.md", "CONTRIBUTING.md")
-    IGNORED = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".agent-state", "node_modules"}
+    IGNORED = {
+        ".git", ".venv", "venv", "__pycache__", ".pytest_cache",
+        ".agent-state", ".ada_artifacts", "node_modules",
+    }
 
     def __init__(self, root: str | Path, max_file_bytes: int = 100_000,
                  max_snapshot_files: int = 500, timeout: float = 30.0):
@@ -154,7 +157,8 @@ class RepositoryAdapter:
         return None
 
     def diff(self) -> str:
-        return self.git(["diff", "--"])
+        """Return a complete patch, including new/deleted files and binary data."""
+        return self.runner.diff_workspace()
 
     def checkpoint(self) -> dict[str, str | None]:
         return {"commit": self.git(["rev-parse", "HEAD"]) or None,

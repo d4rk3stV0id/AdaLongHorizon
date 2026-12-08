@@ -9,6 +9,8 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 from uuid import uuid4
 
+from .artifacts import default_state_dir
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -260,10 +262,21 @@ class BudgetLedger:
             raise ValueError(f"unknown budget kind: {kind}")
         used, limit = limits[kind]
         if used + amount > limit:
-            raise BudgetExceeded(f"{kind} budget exhausted ({used}/{limit})")
+            remaining = max(0, limit - used)
+            raise BudgetExceeded(
+                f"{kind} budget exhausted (used={used}, requested={amount}, "
+                f"limit={limit}, remaining={remaining})",
+                dimension=kind, used=used, requested=amount, limit=limit, remaining=remaining,
+            )
         elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(self.started_at)).total_seconds()
         if elapsed > self.max_task_duration_seconds:
-            raise BudgetExceeded("task duration budget exhausted")
+            remaining = max(0.0, self.max_task_duration_seconds - elapsed)
+            raise BudgetExceeded(
+                f"task duration budget exhausted (used={elapsed:.3f}, requested=0, "
+                f"limit={self.max_task_duration_seconds}, remaining={remaining:.3f})",
+                dimension="task_duration_seconds", used=elapsed, requested=0,
+                limit=self.max_task_duration_seconds, remaining=remaining,
+            )
 
     def record(self, kind: str, amount: int = 1) -> None:
         self.check(kind, amount)
@@ -300,7 +313,13 @@ class BudgetLedger:
             raise ValueError("cost cannot be negative")
         if self.max_cost_estimate is not None and self.estimated_cost + amount > self.max_cost_estimate:
             from .errors import BudgetExceeded
-            raise BudgetExceeded("estimated cost budget exhausted")
+            remaining = max(0.0, self.max_cost_estimate - self.estimated_cost)
+            raise BudgetExceeded(
+                f"estimated cost budget exhausted (used={self.estimated_cost}, requested={amount}, "
+                f"limit={self.max_cost_estimate}, remaining={remaining})",
+                dimension="estimated_cost", used=self.estimated_cost, requested=amount,
+                limit=self.max_cost_estimate, remaining=remaining,
+            )
         self.estimated_cost += amount
 
     def record_failure(self, signature: str) -> None:
@@ -308,7 +327,42 @@ class BudgetLedger:
         self.last_failure_signature = signature
         if self.consecutive_failures > self.max_consecutive_identical_failures:
             from .errors import BudgetExceeded
-            raise BudgetExceeded("consecutive identical failure budget exhausted")
+            used = self.consecutive_failures - 1
+            remaining = max(0, self.max_consecutive_identical_failures - used)
+            raise BudgetExceeded(
+                "consecutive identical failure budget exhausted "
+                f"(used={used}, requested=1, limit={self.max_consecutive_identical_failures}, "
+                f"remaining={remaining})",
+                dimension="consecutive_failures", used=used, requested=1,
+                limit=self.max_consecutive_identical_failures, remaining=remaining,
+            )
+
+    def budget_snapshot(self) -> dict[str, dict[str, int | float | None]]:
+        """Return current consumption and remaining allowance for diagnostics."""
+        elapsed = max(
+            0.0,
+            (datetime.now(timezone.utc) - datetime.fromisoformat(self.started_at)).total_seconds(),
+        )
+        return {
+            "llm_calls": {"used": self.llm_calls, "limit": self.max_llm_calls,
+                          "remaining": max(0, self.max_llm_calls - self.llm_calls)},
+            "tool_actions": {"used": self.tool_actions, "limit": self.max_tool_actions,
+                             "remaining": max(0, self.max_tool_actions - self.tool_actions)},
+            "retries": {"used": self.retries, "limit": self.max_retries,
+                        "remaining": max(0, self.max_retries - self.retries)},
+            "tokens": {"used": self.actual_tokens + self.estimated_tokens,
+                       "limit": self.max_token_estimate,
+                       "remaining": max(0, self.max_token_estimate - self.actual_tokens - self.estimated_tokens)},
+            "task_duration_seconds": {"used": round(elapsed, 3),
+                                       "limit": self.max_task_duration_seconds,
+                                       "remaining": round(max(0.0, self.max_task_duration_seconds - elapsed), 3)},
+            "estimated_cost": {"used": self.estimated_cost, "limit": self.max_cost_estimate,
+                               "remaining": (max(0.0, self.max_cost_estimate - self.estimated_cost)
+                                             if self.max_cost_estimate is not None else None)},
+            "consecutive_failures": {"used": self.consecutive_failures,
+                                     "limit": self.max_consecutive_identical_failures,
+                                     "remaining": max(0, self.max_consecutive_identical_failures - self.consecutive_failures)},
+        }
 
     def clear_failures(self) -> None:
         self.consecutive_failures = 0
@@ -535,14 +589,18 @@ class RepositorySnapshot:
 @dataclass
 class AgentConfig:
     workspace: str
-    state_dir: str = ".agent-state"
+    state_dir: str = field(default_factory=default_state_dir)
     max_file_bytes: int = 100_000
     max_snapshot_files: int = 500
     command_timeout_seconds: float = 30.0
     provider: str = "deterministic"
     ollama_host: str = "http://localhost:11434"
     llm_model: str = "qwen3:8b"
+    ollama_think: bool = False
+    gemini_thinking_level: str = "medium"
+    gemini_timeout_seconds: float = 120.0
     max_rounds: int = 12
     max_replans: int = 2
     max_safe_retries: int = 1
     no_progress_threshold: int = 2
+    max_token_estimate: int = 20_000

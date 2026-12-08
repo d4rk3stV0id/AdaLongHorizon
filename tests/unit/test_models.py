@@ -126,6 +126,20 @@ def test_budget_token_limit():
         ledger.record("tokens", 150)
 
 
+def test_budget_exception_reports_dimension_usage_limit_and_remaining():
+    ledger = BudgetLedger(max_token_estimate=500)
+    ledger.record("tokens", 400)
+
+    with pytest.raises(BudgetExceeded, match="used=400, requested=150, limit=500, remaining=100") as caught:
+        ledger.check("tokens", 150)
+
+    assert caught.value.to_dict() == {
+        "message": str(caught.value), "dimension": "tokens", "used": 400,
+        "requested": 150, "limit": 500, "remaining": 100,
+    }
+    assert ledger.budget_snapshot()["tokens"] == {"used": 400, "limit": 500, "remaining": 100}
+
+
 def test_budget_duration_limit():
     past = (datetime.now(timezone.utc) - timedelta(seconds=1000)).isoformat()
     ledger = BudgetLedger(max_task_duration_seconds=500.0, started_at=past)

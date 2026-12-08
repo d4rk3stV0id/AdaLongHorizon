@@ -2,6 +2,7 @@
 
 from .base import LLMProvider, LLMResponse
 from .ollama import OllamaProvider
+from .gemini import GeminiProvider
 from .provider import DeterministicProvider
 
 __all__ = [
@@ -9,4 +10,5 @@ __all__ = [
     "LLMResponse",
     "DeterministicProvider",
     "OllamaProvider",
+    "GeminiProvider",
 ]

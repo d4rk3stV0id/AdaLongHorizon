@@ -84,8 +84,8 @@ def test_markdown_codeblock_stripped():
     assert response.get("type") == "finish"
 
 
-def test_fallback_to_thinking_trace_if_content_empty():
-    """Verify that if content is empty, valid JSON embedded in thinking is extracted."""
+def test_thinking_trace_is_never_used_as_action_json():
+    """Reasoning text must never be mistaken for a user-facing action."""
     raw_payload = {
         "model": "qwen3:8b",
         "message": {
@@ -100,10 +100,71 @@ def test_fallback_to_thinking_trace_if_content_empty():
 
     provider = OllamaProvider()
     with mock.patch("urllib.request.urlopen", return_value=_make_http_response(200, raw_payload)):
-        response = provider.chat([{"role": "user", "content": "test"}])
+        with pytest.raises(LLMResponseError, match="empty response"):
+            provider.chat([{"role": "user", "content": "test"}])
 
-    assert response.content["type"] == "write_file"
-    assert response.content["path"] == "test.py"
+
+def test_thinking_enabled_is_sent_to_ollama_api():
+    raw = {"model": "qwen3:8b", "message": {"content": '{"type":"finish"}'}}
+    provider = OllamaProvider(model="qwen3:8b", think=True)
+    sent = {}
+
+    def fake_urlopen(req, timeout):
+        if req.full_url.endswith("/api/show"):
+            return _make_http_response(200, {"thinking": {"values": [False, True]}})
+        sent.update(json.loads(req.data.decode("utf-8")))
+        return _make_http_response(200, raw)
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = provider.chat([{"role": "user", "content": "test"}])
+    assert sent["think"] is True
+    assert result.effective_thinking is True
+    assert result.reasoning_config == "enabled"
+
+
+def test_model_without_thinking_capability_is_called_with_thinking_disabled():
+    seen = {}
+
+    def fake_urlopen(req, timeout):
+        if req.full_url.endswith("/api/show"):
+            return _make_http_response(200, {"thinking": {"values": [False]}})
+        seen.update(json.loads(req.data.decode("utf-8")))
+        return _make_http_response(200, {
+            "model": "plain-model", "message": {"content": '{"type":"finish"}'},
+        })
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = OllamaProvider(model="plain-model", think=True).chat(
+            [{"role": "user", "content": "test"}],
+        )
+    assert seen["think"] is False
+    assert result.effective_thinking is False
+    assert result.reasoning_config == "unsupported_disabled"
+
+
+def test_unsupported_thinking_gets_one_fallback_request():
+    error = urllib.error.HTTPError(
+        "http://localhost:11434/api/chat", 400, "Bad Request", None,
+        io.BytesIO(b'{"error":"thinking is not supported by this model"}'),
+    )
+    raw = {"model": "plain-model", "message": {"content": '{"type":"finish"}'}}
+    seen = []
+
+    def fake_urlopen(req, timeout):
+        if req.full_url.endswith("/api/show"):
+            raise urllib.error.URLError("capability metadata is unavailable")
+        seen.append(json.loads(req.data.decode("utf-8"))["think"])
+        if len(seen) == 1:
+            raise error
+        return _make_http_response(200, raw)
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = OllamaProvider(model="plain-model", think=True).chat(
+            [{"role": "user", "content": "test"}],
+        )
+    assert seen == [True, False]
+    assert result.effective_thinking is False
+    assert result.reasoning_config == "unsupported_fallback_disabled"
 
 
 def test_malformed_json_response_raises():

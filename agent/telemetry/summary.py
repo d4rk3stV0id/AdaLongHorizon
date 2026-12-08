@@ -194,6 +194,9 @@ def _classify_outcome(
     events: list[dict[str, Any]],
     verification_statuses: list[str],
     telemetry_incomplete: bool,
+    *,
+    diagnostic: str | None = None,
+    planning_only_success: bool | None = None,
 ) -> tuple[str, str, bool | None, str | None]:
     """Return (status, outcome_classification, verified, final_event_status).
 
@@ -219,7 +222,22 @@ def _classify_outcome(
     last_verification = verification_statuses[-1] if verification_statuses else None
 
     if terminal_event is None:
+        # Older planning-only diagnostics stored their final result in the
+        # manifest before emitting lifecycle events.
+        if diagnostic == "planning_only" and isinstance(planning_only_success, bool):
+            return (
+                ("completed", "planning_only_completed", None, "planning_only")
+                if planning_only_success
+                else ("failed", "planning_only_failed", None, "planning_only")
+            )
         return "interrupted", "interrupted", False if verification_statuses else None, None
+
+    if diagnostic == "planning_only" and final_raw == "planning_only":
+        success = terminal_event.get("payload", {}).get("success") is True
+        return (
+            ("completed", "planning_only_completed", None, final_raw)
+            if success else ("failed", "planning_only_failed", None, final_raw)
+        )
 
     if final_raw == "completed":
         if verified_count > 0 and last_verification == "verified":
@@ -295,6 +313,18 @@ def build_execution_summary(state_root: str | Path, execution_id: str) -> dict[s
     round_started_count = 0
 
     planning_calls = 0
+    planning_completed_by_round: dict[int | None, int] = {}
+    for item in events:
+        if item.get("event_type") == "planning_completed":
+            rnum = item.get("round_number")
+            if not isinstance(rnum, int) or isinstance(rnum, bool):
+                rnum = None
+            planning_completed_by_round[rnum] = planning_completed_by_round.get(rnum, 0) + 1
+    # Preserve planner-phase counts (including deterministic planners), while
+    # using provider invocation events as the fallback for failed initial plans
+    # and as the count for replans. A successful initial plan emits both event
+    # types, so consume its matching phase event instead of double-counting it.
+    planning_calls = sum(planning_completed_by_round.values())
     replan_count = 0
     replan_successes = 0
     replan_failures = 0
@@ -371,8 +401,6 @@ def build_execution_summary(state_root: str | Path, execution_id: str) -> dict[s
 
         if etype == "round_started":
             round_started_count += 1
-        elif etype == "planning_completed":
-            planning_calls += 1
         elif etype == "replanning_completed":
             replan_count += 1
             if payload.get("success") is True:
@@ -402,6 +430,17 @@ def build_execution_summary(state_root: str | Path, execution_id: str) -> dict[s
             checkpoints_created += 1
         elif etype == "llm_invocation_completed":
             llm_calls += 1
+            if payload.get("role") == "planning":
+                if payload.get("phase") == "replanning":
+                    planning_calls += 1
+                else:
+                    rnum = ev.get("round_number")
+                    if not isinstance(rnum, int) or isinstance(rnum, bool):
+                        rnum = None
+                    if planning_completed_by_round.get(rnum, 0) > 0:
+                        planning_completed_by_round[rnum] -= 1
+                    else:
+                        planning_calls += 1
             loc_dur = _nonneg_number(payload.get("local_duration_ms"))
             if loc_dur is not None:
                 llm_duration_ms += loc_dur
@@ -431,8 +470,13 @@ def build_execution_summary(state_root: str | Path, execution_id: str) -> dict[s
             started_at_utc = ts
             break
 
+    metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
+    diagnostic = metadata.get("diagnostic") if isinstance(metadata, dict) else None
+    planning_only_success = metadata.get("request_success") if isinstance(metadata, dict) else None
     status, classification, verified, final_event_status = _classify_outcome(
         events, verification_statuses, incomplete,
+        diagnostic=diagnostic if isinstance(diagnostic, str) else None,
+        planning_only_success=planning_only_success if isinstance(planning_only_success, bool) else None,
     )
 
     completed_at_utc: str | None = None
@@ -442,10 +486,21 @@ def build_execution_summary(state_root: str | Path, execution_id: str) -> dict[s
             ts = exec_completed[-1].get("timestamp_utc") or exec_completed[-1].get("timestamp")
             if isinstance(ts, str) and ts:
                 completed_at_utc = ts
+        elif diagnostic == "planning_only" and events:
+            ts = events[-1].get("timestamp_utc") or events[-1].get("timestamp")
+            if isinstance(ts, str) and ts:
+                completed_at_utc = ts
 
     active_execution_duration_ms: float | None = None
     if segments and all(seg["duration_ms"] is not None for seg in segments):
         active_execution_duration_ms = round(sum(seg["duration_ms"] for seg in segments), 3)
+    if diagnostic == "planning_only" and has_llm_duration:
+        # Legacy diagnostics started the collector after the provider call, so
+        # event elapsed time only covered persistence. Include their measured
+        # planner invocation duration in the run duration.
+        active_execution_duration_ms = max(
+            active_execution_duration_ms or 0.0, round(llm_duration_ms, 3),
+        )
 
     elapsed_wall_clock_ms: float | None = None
     if completed_at_utc is not None:

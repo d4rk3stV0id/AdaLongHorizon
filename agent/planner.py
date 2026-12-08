@@ -216,10 +216,15 @@ class Planner:
                 bounded_issue, bounded_snapshot, state, budget, schema,
             )
         except Exception as exc:
-            self._append_usage(state, {
+            failed_usage = {
                 "purpose": "planning", "success": False,
                 "estimated_tokens": estimate, "error": f"{type(exc).__name__}: {exc}",
-            })
+            }
+            diagnostics = getattr(exc, "provider_diagnostics", None)
+            if isinstance(diagnostics, dict):
+                # Gemini's adapter has already scrubbed prompt and credential values.
+                failed_usage["provider_diagnostics"] = diagnostics
+            self._append_usage(state, failed_usage)
             raise
 
         usage: dict[str, Any] = {
@@ -229,6 +234,9 @@ class Planner:
         }
         if isinstance(response, LLMResponse):
             usage["latency_ms"] = response.duration_ms
+            usage["latency_source"] = response.duration_source
+            usage["effective_thinking"] = response.effective_thinking
+            usage["reasoning_config"] = response.reasoning_config
             usage["usage_available"] = response.usage_available
             if response.usage_available:
                 usage.update({

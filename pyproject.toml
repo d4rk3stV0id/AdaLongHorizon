@@ -11,6 +11,8 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+benchmark = ["datasets>=3.0", "swebench>=5.0"]
+gemini = ["google-genai>=2.0.0"]
 
 [project.scripts]
 ada-agent = "agent.__main__:main"
@@ -20,5 +22,5 @@ include = ["agent*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-p no:cacheprovider --basetemp=.pytest_tmp --import-mode=importlib"
+addopts = "-p no:cacheprovider --import-mode=importlib"
 

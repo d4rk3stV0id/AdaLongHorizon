@@ -10,6 +10,7 @@ import tempfile
 import shutil
 from pathlib import Path
 
+from .artifacts import ensure_artifact_dir
 from .config import load_config
 from .errors import BudgetExceeded, LLMProviderError, RepositoryError
 from .executor import Executor
@@ -17,6 +18,12 @@ from .llm.ollama import OllamaProvider
 from .models import IssueSpec, ObservationBundle, Plan, PlanStep, TaskState
 from .orchestrator import Orchestrator
 from .tools.repository import RepositoryAdapter
+
+
+def _temporary_workspace(prefix: str) -> tempfile.TemporaryDirectory:
+    """Create a disposable demo workspace under the local artifact root."""
+    parent = ensure_artifact_dir("runtime", "temporary_workspaces")
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
 
 
 def _demo_git(args: list[str], cwd: Path) -> None:
@@ -30,7 +37,7 @@ def _demo_git(args: list[str], cwd: Path) -> None:
         try:
             count = int(env["GIT_CONFIG_COUNT"])
             valid = count >= 0 and all(
-                f"GIT_CONFIG_KEY_{index}" in env and f"GIT_CONFIG_VALUE_{index}" in env
+                bool(env.get(f"GIT_CONFIG_KEY_{index}")) and bool(env.get(f"GIT_CONFIG_VALUE_{index}"))
                 for index in range(count)
             )
         except ValueError:
@@ -61,7 +68,7 @@ def _demo_changed_files(root: Path) -> list[str]:
 
 
 def demo(task: str = "multiply") -> int:
-    with tempfile.TemporaryDirectory(prefix="ada-agent-demo-") as directory:
+    with _temporary_workspace("ada-agent-demo-") as directory:
         root = Path(directory)
         (root / "src").mkdir()
         (root / "tests").mkdir()
@@ -92,6 +99,7 @@ def demo(task: str = "multiply") -> int:
             )
 
         config = load_config(root)
+        config.state_dir = str(root / ".agent-state")
         config.provider = "deterministic"
         orchestrator = Orchestrator(config)
         state, observations = orchestrator.run(issue)
@@ -133,9 +141,7 @@ def demo(task: str = "multiply") -> int:
 
 def multi_round_demo() -> int:
     """Demonstrate deterministic verified progress across persisted rounds."""
-    with tempfile.TemporaryDirectory(
-        prefix="ada-multi-round-demo-",
-    ) as directory:
+    with _temporary_workspace("ada-multi-round-demo-") as directory:
         root = Path(directory)
         (root / "src").mkdir()
         (root / "tests").mkdir()
@@ -166,6 +172,7 @@ def multi_round_demo() -> int:
             ],
         )
         config = load_config(root)
+        config.state_dir = str(root / ".agent-state")
         config.provider = "deterministic"
         orchestrator = Orchestrator(config)
         progress, _ = orchestrator.run_persistent(issue)
@@ -244,9 +251,23 @@ def multi_round_demo() -> int:
 
 
 def llm_smoke_test() -> int:
-    """Make one explicit structured request to the configured local Ollama model."""
+    """Make one explicit structured request to the configured model provider."""
     config = load_config()
-    provider = OllamaProvider(host=config.ollama_host, model=config.llm_model)
+    if config.provider == "ollama":
+        provider = OllamaProvider(
+            host=config.ollama_host, model=config.llm_model, think=config.ollama_think,
+        )
+        reasoning_config = "enabled" if config.ollama_think else "disabled"
+    elif config.provider == "gemini":
+        from .llm.gemini import GeminiProvider
+        provider = GeminiProvider(
+            model=config.llm_model, thinking_level=config.gemini_thinking_level,
+            timeout=config.gemini_timeout_seconds,
+        )
+        reasoning_config = config.gemini_thinking_level
+    else:
+        print(json.dumps({"success": False, "error": "llm-smoke-test requires ADA_AGENT_PROVIDER=ollama or gemini"}, indent=2))
+        return 2
     schema = {
         "type": "object",
         "properties": {"product": {"type": "integer"}},
@@ -271,7 +292,7 @@ def llm_smoke_test() -> int:
         "total_tokens": response.total_tokens,
         "usage_available": response.usage_available,
         "duration_ms": response.duration_ms,
-        "think": provider.think,
+        "reasoning_config": reasoning_config,
         "thinking_present": bool(response.thinking),
         "done": response.done,
         "done_reason": response.done_reason,
@@ -281,7 +302,7 @@ def llm_smoke_test() -> int:
 
 def executor_ollama_smoke_test() -> int:
     """Run one Ollama-generated action in a disposable repository."""
-    with tempfile.TemporaryDirectory(prefix="ada-executor-ollama-") as directory:
+    with _temporary_workspace("ada-executor-ollama-") as directory:
         root = Path(directory)
         (root / "src").mkdir()
         (root / "tests").mkdir()
@@ -302,6 +323,7 @@ def executor_ollama_smoke_test() -> int:
         )
 
         config = load_config(root)
+        config.state_dir = str(root / ".agent-state")
         config.provider = "ollama"
         orchestrator = Orchestrator(config)
         repository: RepositoryAdapter = orchestrator.repository
@@ -364,7 +386,7 @@ def executor_ollama_smoke_test() -> int:
 
 def ollama_demo() -> int:
     """Run planning, execution, and pytest in a disposable repository using Ollama."""
-    with tempfile.TemporaryDirectory(prefix="ada-ollama-demo-", dir=Path.cwd()) as directory:
+    with _temporary_workspace("ada-ollama-demo-") as directory:
         root = Path(directory)
         (root / "src").mkdir()
         (root / "tests").mkdir()
@@ -390,6 +412,7 @@ def ollama_demo() -> int:
         _demo_git(["commit", "-q", "-m", "temporary baseline"], root)
 
         config = load_config(root)
+        config.state_dir = str(root / ".agent-state")
         config.provider = "ollama"
         orchestrator = Orchestrator(config)
         issue = IssueSpec(
@@ -465,9 +488,7 @@ def ollama_demo() -> int:
 
 def ollama_multi_round_demo() -> int:
     """Run two independently verified persistent rounds using Ollama."""
-    with tempfile.TemporaryDirectory(
-        prefix="ada-ollama-multi-round-demo-",
-    ) as directory:
+    with _temporary_workspace("ada-ollama-multi-round-demo-") as directory:
         root = Path(directory)
         (root / "src").mkdir()
         (root / "tests").mkdir()
@@ -507,6 +528,7 @@ def ollama_multi_round_demo() -> int:
         _demo_git(["commit", "-q", "-m", "temporary multi-round baseline"], root)
 
         config = load_config(root)
+        config.state_dir = str(root / ".agent-state")
         config.provider = "ollama"
         orchestrator = Orchestrator(config)
         issue = IssueSpec(
@@ -624,7 +646,15 @@ def main() -> int:
         help="Run a deterministic persistent-state multi-round demonstration",
     )
 
-    subparsers.add_parser("llm-smoke-test", help="Send one structured request to configured Ollama model")
+    subparsers.add_parser("llm-smoke-test", help="Send one structured request to configured Ollama or Gemini model")
+    subparsers.add_parser(
+        "gemini-planning-diagnostic",
+        help="Make one isolated Gemini planning request and stop before action execution",
+    )
+    subparsers.add_parser(
+        "planning-only-diagnostic",
+        help="Make one configured Ollama or Gemini planning request and stop before action execution",
+    )
     subparsers.add_parser(
         "executor-ollama-smoke",
         help="Run one Qwen-generated action through Executor in a temporary workspace",
@@ -645,6 +675,12 @@ def main() -> int:
         return multi_round_demo()
     if args.command == "llm-smoke-test":
         return llm_smoke_test()
+    if args.command == "gemini-planning-diagnostic":
+        from .planning_diagnostic import main as planning_diagnostic_main
+        return planning_diagnostic_main(expected_provider="gemini")
+    if args.command == "planning-only-diagnostic":
+        from .planning_diagnostic import main as planning_diagnostic_main
+        return planning_diagnostic_main()
     if args.command == "executor-ollama-smoke":
         return executor_ollama_smoke_test()
     if args.command == "ollama-demo":

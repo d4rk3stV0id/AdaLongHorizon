@@ -121,9 +121,9 @@ replanning, or recovery decisions.
 
 Telemetry is stored independently from task state under:
 
-- `.agent-state/telemetry/executions/<execution_id>/events.jsonl`
-- `.agent-state/telemetry/executions/<execution_id>/manifest.json`
-- `.agent-state/telemetry/executions/<execution_id>/summary.json`
+- `.ada_artifacts/runtime/state/telemetry/executions/<execution_id>/events.jsonl`
+- `.ada_artifacts/runtime/state/telemetry/executions/<execution_id>/manifest.json`
+- `.ada_artifacts/runtime/state/telemetry/executions/<execution_id>/summary.json`
 
 Each `RunEvent` record is versioned (`schema_version: 1`) and carries:
 
@@ -218,7 +218,7 @@ All demos print JSON and use disposable workspaces unless noted otherwise.
 | `py -m agent demo` | Deterministic | A complete single-task planning, execution, and verification cycle. |
 | `py -m agent demo --task normalize` | Deterministic | The whitespace-normalization variant of the single-task demo. |
 | `py -m agent multi-round-demo` | Deterministic | Two independently verified requirements through persistent rounds. |
-| `py -m agent llm-smoke-test` | Ollama | One schema-constrained model request; it does not inspect or modify a repository. |
+| `py -m agent llm-smoke-test` | Configured Ollama or Gemini | One structured model request; it does not inspect or modify a repository. |
 | `py -m agent executor-ollama-smoke` | Ollama | One model-generated executor action and its fixture test. |
 | `py -m agent ollama-demo` | Ollama | Full planning, execution, and verification in a temporary repository. |
 | `py -m agent ollama-multi-round-demo` | Ollama | Two persistent rounds with provider usage and run-trace output. |
@@ -238,9 +238,37 @@ py -m agent ollama-demo
 ```
 
 The provider requests JSON-schema-constrained output derived from the plan
-models. It records provider-reported token usage when available. The current
-implementation sends `think=false`; it does not infer separate reasoning-token
-counts from Ollama responses.
+models. It records provider-reported token usage when available. Thinking is
+disabled by default; set `ADA_OLLAMA_THINK=true` to request it. Ollama's
+`message.thinking` trace is kept separate from the JSON action and is never used
+as an action fallback. If the API explicitly rejects the thinking option, one
+bounded fallback request is sent with thinking disabled and recorded as such.
+
+## Gemini setup
+
+Install the optional Google SDK and configure Gemini without source changes:
+
+```powershell
+py -m pip install -e ".[gemini]"
+$env:ADA_AGENT_PROVIDER = "gemini"
+$env:ADA_LLM_MODEL = "gemini-3.8-flash"
+$env:ADA_GEMINI_THINKING_LEVEL = "medium"
+$env:GEMINI_API_KEY = "<your key>"
+py -m agent llm-smoke-test
+```
+
+The provider uses Google's official `google-genai` SDK with JSON-mode responses,
+the existing plan schema for planning, and no Gemini-side tool execution. SDK
+retries are set to one attempt to avoid hidden repeated requests. Model output
+and thinking tokens are read from provider usage metadata when present. Run
+manifests and telemetry record provider, model and reasoning configuration but
+never include the key. Free-tier Gemini access is limited by account/project and
+model and may change; input and output data may be used to improve Google
+products under the free tier. Avoid sending repository secrets or sensitive
+private code. See Google's [model catalog](https://ai.google.dev/gemini-api/docs/models),
+[rate limits](https://ai.google.dev/gemini-api/docs/rate-limits),
+[pricing and data use](https://ai.google.dev/gemini-api/docs/pricing), and
+[terms](https://ai.google.dev/gemini-api/docs/terms).
 
 ## Configuration
 
@@ -249,15 +277,71 @@ deterministic local demos.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ADA_AGENT_PROVIDER` | `deterministic` | Provider selected by the orchestrator; set to `ollama` for model-backed execution. |
+| `ADA_AGENT_PROVIDER` | `deterministic` | Provider selected by the orchestrator: `ollama` or `gemini` for model-backed execution. |
 | `ADA_OLLAMA_HOST` | `http://localhost:11434` | Ollama HTTP endpoint. |
-| `ADA_LLM_MODEL` | `qwen3:8b` | Ollama model name. |
-| `ADA_AGENT_STATE_DIR` | `.agent-state` | Directory for task state, checkpoints, journals, and events. |
+| `ADA_OLLAMA_THINK` | `false` | Ollama thinking control; defaults off for backward compatibility. |
+| `ADA_LLM_MODEL` | provider dependent | Defaults to `qwen3:8b` for Ollama or `gemini-3.8-flash` for Gemini. |
+| `ADA_GEMINI_THINKING_LEVEL` | `medium` | Gemini reasoning effort (`low`, `medium`, `high` for Gemini 3.8 Flash). |
+| `GEMINI_API_KEY` | unset | Gemini Developer API key; never stored in run metadata. |
+| `ADA_GEMINI_TIMEOUT` | `120` | Gemini request timeout in seconds; SDK retries are limited to one attempt. |
+| `ADA_ARTIFACTS_DIR` | `<project>/.ada_artifacts` | Root for local runtime, diagnostic, benchmark, and test artifacts. Relative overrides resolve from the project root. |
+| `ADA_AGENT_STATE_DIR` | `<artifact-root>/runtime/state` | Directory for task state, checkpoints, journals, and telemetry. Relative overrides resolve from the task workspace. |
 | `ADA_AGENT_COMMAND_TIMEOUT` | `30` | Per-command timeout in seconds. |
 | `ADA_AGENT_MAX_ROUNDS` | `12` | Maximum persistent rounds. |
 | `ADA_AGENT_MAX_REPLANS` | `2` | Maximum plan revisions per round. |
 | `ADA_AGENT_MAX_SAFE_RETRIES` | `1` | Maximum safe retries per round. |
 | `ADA_AGENT_NO_PROGRESS_THRESHOLD` | `2` | Repeated no-progress threshold before execution stops. |
+| `ADA_AGENT_MAX_TOKEN_ESTIMATE` | `20000` | Per-task token budget; provider-reported and estimated usage both count. |
+
+## SWE-bench Verified (single task)
+
+The optional `agent.benchmarks.swebench` integration loads only the instance
+ID, repository, base commit, and problem statement for the agent. Reference
+patches and grading fields remain outside the agent-facing task object. It
+clones the repository at the exact base commit into a disposable workspace,
+runs the existing `Orchestrator.run_persistent()` path, writes a complete patch
+and official prediction JSONL, and keeps internal verification separate from
+the later SWE-bench verdict.
+
+Install the optional integration dependencies when ready to run it:
+
+```powershell
+py -m pip install -e ".[benchmark]"
+```
+
+Run one task and then invoke the official evaluator (the latter starts Docker
+grading and is intentionally a separate command):
+
+```powershell
+$env:ADA_AGENT_PROVIDER = "ollama"
+$env:ADA_LLM_MODEL = "qwen3:8b"
+py -m agent.benchmarks.swebench run --instance <instance_id>
+py -m agent.benchmarks.swebench evaluate --predictions .ada_artifacts/benchmarks/swebench/runs/<run>/predictions.jsonl --run-id <unique-run-id>
+```
+
+By default, run manifests, predictions, patches, state, and cloned task
+workspaces are written under `.ada_artifacts/benchmarks/swebench/`. Pass
+`--output <directory>` to select a custom run directory; existing non-empty
+directories are refused to protect prior results. Dataset files use the
+`.ada_artifacts/benchmarks/swebench/datasets/` cache unless a Hugging Face cache
+environment variable is set.
+
+Optionally pass `--revision <dataset-revision>` to pin the Hugging Face dataset
+revision. Each run writes `predictions.jsonl`, `model.patch`, and `run.json`.
+After evaluation, attach that instance's official `report.json` while retaining
+the independent internal result:
+
+```powershell
+py -m agent.benchmarks.swebench record-report --manifest .ada_artifacts/benchmarks/swebench/runs/<run>/run.json --report .ada_artifacts/benchmarks/swebench/runs/<run>/logs/run_evaluation/<unique-run-id>/<model-directory>/<instance_id>/report.json
+```
+
+The dataset loader follows the [official SWE-bench dataset
+guide](https://github.com/SWE-bench/SWE-bench/blob/main/docs/guides/datasets.md);
+the evaluator CLI and report layout follow the [official evaluation
+guide](https://github.com/SWE-bench/SWE-bench/blob/main/docs/guides/evaluation.md).
+Local grading requires Docker and substantial disk/RAM/CPU resources; see the
+official setup guide before running it. No benchmark evaluation is performed
+by the unit tests.
 
 ## Testing
 

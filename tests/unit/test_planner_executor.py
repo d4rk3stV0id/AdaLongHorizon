@@ -377,7 +377,8 @@ def test_executor_consumes_ollama_response_validates_and_executes(tmp_path: Path
         "provider": "ollama", "model": "qwen3:8b", "prompt_tokens": 42,
         "output_tokens": 15, "total_tokens": 57, "duration_ms": 800.0,
         "done": True, "done_reason": "stop", "thinking_present": False,
-        "usage_available": True,
+        "usage_available": True, "effective_thinking": False,
+        "reasoning_config": "disabled",
     }
     assert state.budget.llm_calls == 1
     assert state.budget.actual_tokens == 57

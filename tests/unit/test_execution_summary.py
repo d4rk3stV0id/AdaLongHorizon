@@ -228,6 +228,69 @@ def test_unavailable_tokens_represented_as_none_not_zero(tmp_path: Path):
     assert ru["token_provenance"] == "unavailable"
 
 
+def test_persistent_token_budget_is_configurable_and_exhaustion_is_reported(tmp_path: Path, git_repo: Path):
+    _setup_repo(git_repo)
+    config = AgentConfig(workspace=str(git_repo), max_token_estimate=1)
+
+    progress, rounds = Orchestrator(config, DeterministicProvider()).run_persistent(_demo_issue())
+
+    state, _ = rounds[0]
+    assert progress.status.value == "blocked"
+    assert state.status == Lifecycle.BUDGET_EXHAUSTED
+    assert state.budget.max_token_estimate == 1
+    assert state.transient["budget_exhaustion"]["dimension"] == "tokens"
+    assert state.transient["budget_exhaustion"]["budget_snapshot"]["tokens"]["limit"] == 1
+    summary = list_execution_summaries(git_repo / ".agent-state")[0]
+    assert summary["outcome"]["classification"] == "budget_exhausted"
+    assert summary["outcome"]["final_event_status"] == "budget_exhausted"
+    telemetry_events = next((git_repo / ".agent-state" / "telemetry" / "executions").glob("*/events.jsonl"))
+    events = [json.loads(line) for line in telemetry_events.read_text(encoding="utf-8").splitlines()]
+    budget_event = next(event for event in events if event["event_type"] == "budget_exhausted")
+    assert budget_event["payload"]["dimension"] == "tokens"
+    assert budget_event["payload"]["requested"] > budget_event["payload"]["remaining"]
+    assert budget_event["payload"]["budget_snapshot"]["tokens"]["limit"] == 1
+
+
+def test_budget_exhaustion_during_initial_planning_is_not_reported_as_failure(git_repo: Path):
+    _setup_repo(git_repo)
+    config = AgentConfig(workspace=str(git_repo), provider="ollama", max_token_estimate=1)
+
+    state, _ = Orchestrator(config, provider=object()).run(_demo_issue())
+
+    assert state.status == Lifecycle.BUDGET_EXHAUSTED
+    assert state.transient["budget_exhaustion"]["dimension"] == "tokens"
+    summary = list_execution_summaries(git_repo / ".agent-state")[0]
+    assert summary["outcome"]["classification"] == "budget_exhausted"
+    assert summary["resource_usage"]["llm_calls"] == 0
+
+
+def test_replan_invocations_and_budget_exhaustion_event_are_summarized(tmp_path: Path):
+    collector = TelemetryCollector(tmp_path, "task-budget", execution_id="exec-budget")
+    collector.emit("execution_started")
+    collector.emit("planning_completed", {"success": True})
+    collector.emit("llm_invocation_completed", {
+        "role": "planning", "success": True,
+        "usage": {"usage_available": True, "input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+    })
+    collector.emit("llm_invocation_completed", {
+        "role": "planning", "phase": "replanning", "success": True,
+        "usage": {"usage_available": True, "input_tokens": 20, "output_tokens": 3, "total_tokens": 23},
+    })
+    collector.emit("replanning_completed", {"success": True})
+    collector.emit("budget_exhausted", {
+        "dimension": "tokens", "used": 15095, "requested": 5100,
+        "limit": 20000, "remaining": 4905,
+    })
+    collector.emit("execution_completed", {"status": "BUDGET_EXHAUSTED"})
+
+    summary = build_execution_summary(tmp_path, "exec-budget")
+
+    assert summary["activity"]["planning_calls"] == 2
+    assert summary["resource_usage"]["llm_calls"] == 2
+    assert summary["resource_usage"]["provider_reported_total_tokens"] == 35
+    assert summary["outcome"]["classification"] == "budget_exhausted"
+
+
 # ---------------------------------------------------------------------------
 # 6 & 7. Outcome classification & partial/interrupted executions
 # ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ from pathlib import Path
 from agent.models import AgentConfig, IssueSpec, Lifecycle, ToolResult
 from agent.orchestrator import Orchestrator
 from agent.state.progress import RequirementStatus
+from agent.telemetry import list_execution_summaries
 
 
 class ReplanProvider:
@@ -54,6 +55,9 @@ def test_operation_blocker_replans_to_alternative_strategy(git_repo: Path):
     assert state.plan.version == 2
     assert progress.requirements[0].status == RequirementStatus.COMPLETED
     assert progress.rounds[0].revision_history[0]["result"] == "activated"
+    summary = list_execution_summaries(git_repo / ".agent-state")[0]
+    assert summary["resource_usage"]["llm_calls"] == 4
+    assert summary["activity"]["planning_calls"] == 2
 
 
 def test_terminal_permission_blocker_does_not_replan(git_repo: Path):

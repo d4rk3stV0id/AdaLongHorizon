@@ -200,7 +200,9 @@ class Executor:
                 "token_measurement_source": "provider_reported" if provider_response.usage_available else "estimated",
                 "estimated_tokens": None if provider_response.usage_available else usage.get("estimated_tokens"),
                 "provider_duration_ms": provider_response.duration_ms,
-                "provider_duration_source": "provider_reported",
+                "provider_duration_source": provider_response.duration_source,
+                "effective_thinking": provider_response.effective_thinking,
+                "reasoning_config": provider_response.reasoning_config,
                 "local_duration_ms": round((perf_counter() - invocation_started) * 1000, 3),
                 "local_duration_source": "locally_measured"})
             state.transient["last_llm_response"] = {
@@ -214,6 +216,8 @@ class Executor:
                 "done_reason": provider_response.done_reason,
                 "thinking_present": bool(provider_response.thinking),
                 "usage_available": provider_response.usage_available,
+                "effective_thinking": provider_response.effective_thinking,
+                "reasoning_config": provider_response.reasoning_config,
             }
             if provider_response.usage_available:
                 state.budget.record_actual_usage(

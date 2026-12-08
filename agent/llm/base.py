@@ -14,6 +14,7 @@ class LLMResponse:
     output_tokens: int = 0
     total_tokens: int = 0
     duration_ms: float = 0.0
+    duration_source: str = "provider_reported"
     model: str = ""
     provider: str = ""
     done: bool | None = None
@@ -22,6 +23,8 @@ class LLMResponse:
     eval_duration_ms: float | None = None
     thinking: str | None = None
     usage_available: bool = False
+    effective_thinking: bool | None = None
+    reasoning_config: str | None = None
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.content.get(key, default)

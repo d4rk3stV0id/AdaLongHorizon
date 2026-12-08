@@ -34,6 +34,17 @@ from .telemetry.logger import EventLogger
 from .tools.repository import RepositoryAdapter
 from .telemetry import TelemetryCollector
 
+_LLM_PROVIDERS = {"ollama", "gemini"}
+
+
+def _provider_metadata(config: AgentConfig) -> dict[str, object]:
+    metadata: dict[str, object] = {"provider": config.provider, "model": config.llm_model}
+    if config.provider == "ollama":
+        metadata["thinking_enabled"] = config.ollama_think
+    elif config.provider == "gemini":
+        metadata["thinking_level"] = config.gemini_thinking_level
+    return metadata
+
 
 class Orchestrator:
     def __init__(self, config: AgentConfig, provider=None):
@@ -48,10 +59,18 @@ class Orchestrator:
             self.provider = provider
         elif config.provider == "ollama":
             from .llm.ollama import OllamaProvider
-            self.provider = OllamaProvider(host=config.ollama_host, model=config.llm_model)
+            self.provider = OllamaProvider(
+                host=config.ollama_host, model=config.llm_model, think=config.ollama_think,
+            )
+        elif config.provider == "gemini":
+            from .llm.gemini import GeminiProvider
+            self.provider = GeminiProvider(
+                model=config.llm_model, thinking_level=config.gemini_thinking_level,
+                timeout=config.gemini_timeout_seconds,
+            )
         else:
             self.provider = DeterministicProvider()
-        self.planner = Planner(self.provider if config.provider == "ollama" else None)
+        self.planner = Planner(self.provider if config.provider in _LLM_PROVIDERS else None)
         self.verifier = Verifier()
         self.manager = MEAManager()
         self.last_run_trace: RunTrace | None = None
@@ -69,7 +88,7 @@ class Orchestrator:
         created_telemetry = telemetry is None
         collector = telemetry or TelemetryCollector(
             self.store.root, persistent_state.task_id if persistent_state is not None else task_id,
-            metadata={"provider": self.config.provider, "model": self.config.llm_model},
+            metadata=_provider_metadata(self.config),
         )
         if created_telemetry:
             collector.emit("execution_started", {"provider": self.config.provider}, round_number=round_id)
@@ -95,10 +114,14 @@ class Orchestrator:
     ) -> tuple[TaskState, ObservationBundle]:
         state = TaskState(
             issue,
-            budget=budget or BudgetLedger(command_timeout_seconds=self.config.command_timeout_seconds),
+            budget=budget or BudgetLedger(
+                command_timeout_seconds=self.config.command_timeout_seconds,
+                max_token_estimate=self.config.max_token_estimate,
+            ),
             task_id=task_id,
         )
         obs = ObservationBundle(state.task_id)
+        planning_telemetry_emitted = False
         self._save_event(state, "task_created")
 
         try:
@@ -119,9 +142,10 @@ class Orchestrator:
                 "local_duration_ms": round((perf_counter() - planning_started) * 1000, 3),
                 "duration_source": "locally_measured"}
             telemetry.emit("planning_completed", planning_payload, round_number=round_id)
-            if self.config.provider == "ollama":
+            if self.config.provider in _LLM_PROVIDERS:
                 telemetry.emit("llm_invocation_completed", {"role": "planning", **planning_payload,
                     "usage": state.transient.get("last_llm_usage")}, round_number=round_id)
+                planning_telemetry_emitted = True
             if contract is not None:
                 state.plan.requirement_ids = list(contract.requirement_ids)
             recovery_id = repository_identity(snapshot.root, snapshot.baseline_commit)
@@ -142,10 +166,22 @@ class Orchestrator:
                 requirement_checks=requirement_checks,
                 round_id=round_id, contract=contract, telemetry=telemetry,
             )
+        except BudgetExceeded as exc:
+            if state.status not in {Lifecycle.COMPLETED, Lifecycle.BLOCKED, Lifecycle.FAILED, Lifecycle.BUDGET_EXHAUSTED}:
+                state.transition(Lifecycle.BUDGET_EXHAUSTED)
+            payload = self._budget_exhaustion_payload(state, exc)
+            if state.status == Lifecycle.BUDGET_EXHAUSTED and not planning_telemetry_emitted:
+                self._emit_recorded_planning_failure(state, telemetry, round_id)
+            obs.notes.append(str(exc))
+            telemetry.emit("budget_exhausted", payload, round_number=round_id)
+            telemetry.emit("execution_completed", {"status": state.status.value, "error": str(exc)}, round_number=round_id)
+            self._save_event(state, "task_finished", {
+                "status": state.status.value, "error": str(exc), "budget_exhaustion": payload,
+            })
+            return state, obs
         except Exception as exc:
-            if state.status == Lifecycle.PLANNING and self.config.provider == "ollama":
-                telemetry.emit("llm_invocation_completed", {"role": "planning", "success": False,
-                    "token_measurement_source": "unavailable", "error": type(exc).__name__}, round_number=round_id)
+            if state.status == Lifecycle.PLANNING and self.config.provider in _LLM_PROVIDERS and not planning_telemetry_emitted:
+                self._emit_recorded_planning_failure(state, telemetry, round_id, error=exc)
             state.transient["error"] = str(exc)
             terminal = {Lifecycle.COMPLETED, Lifecycle.BLOCKED, Lifecycle.FAILED, Lifecycle.BUDGET_EXHAUSTED}
             if state.status not in terminal:
@@ -232,6 +268,7 @@ class Orchestrator:
                     old_plan = state.plan
                     replan_snapshot = self.repository.inspect()
                     replan_started = perf_counter()
+                    usage_start = len(state.transient.get("llm_usage", []))
                     try:
                         candidate = self.planner.create_revised_plan(
                             state.issue, replan_snapshot, state, state.budget,
@@ -240,6 +277,23 @@ class Orchestrator:
                         errors = replanning.validate_candidate(candidate, state, contract, replan_snapshot)
                     except Exception as exc:
                         candidate, errors = None, [f"revision proposal failed: {type(exc).__name__}: {exc}"]
+                    finally:
+                        if telemetry is not None and self.config.provider in _LLM_PROVIDERS:
+                            for usage in state.transient.get("llm_usage", [])[usage_start:]:
+                                if usage.get("purpose") != "planning":
+                                    continue
+                                measurement = (
+                                    "provider_reported" if usage.get("usage_available") is True
+                                    else "estimated" if usage.get("estimated_tokens") is not None
+                                    else "unavailable"
+                                )
+                                telemetry.emit("llm_invocation_completed", {
+                                    "role": "planning", "phase": "replanning",
+                                    "success": usage.get("success", False), "usage": usage,
+                                    "token_measurement_source": measurement,
+                                    "local_duration_ms": round((perf_counter() - replan_started) * 1000, 3),
+                                    "local_duration_source": "locally_measured",
+                                }, round_number=round_id)
                     if candidate is not None and not errors:
                         replanning.activate(old_plan, candidate, contract, replan_snapshot, outcome)
                         if record is not None:
@@ -302,17 +356,20 @@ class Orchestrator:
                 state.budget.clear_failures()
                 state.transition(Lifecycle.COMPLETED)
             elif not all_steps_done or not verification.verified:
-                state.transition(Lifecycle.BLOCKED)
                 if not all_steps_done:
                     obs.notes.append("Plan execution stopped before all steps were completed.")
                 state.budget.record_failure("verification:" + "|".join(verification.failures)[:200])
+                state.transition(Lifecycle.BLOCKED)
             else:
                 state.budget.record_failure(f"{test_result.exit_code}:{test_result.stderr[-200:]}")
                 state.transition(Lifecycle.BLOCKED)
 
         except BudgetExceeded as exc:
-            if state.status != Lifecycle.COMPLETED:
+            if state.status not in {Lifecycle.COMPLETED, Lifecycle.BLOCKED, Lifecycle.FAILED, Lifecycle.BUDGET_EXHAUSTED}:
                 state.transition(Lifecycle.BUDGET_EXHAUSTED)
+            payload = self._budget_exhaustion_payload(state, exc)
+            if telemetry:
+                telemetry.emit("budget_exhausted", payload, round_number=round_id)
             obs.notes.append(str(exc))
         except Exception as exc:
             state.transient["error"] = str(exc)
@@ -324,10 +381,16 @@ class Orchestrator:
         self._save_event(state, "task_finished", {
             "status": state.status.value,
             "error": state.transient.get("error"),
+            "budget_exhaustion": state.transient.get("budget_exhaustion"),
             "llm_usage": state.transient.get("last_llm_usage"),
             "verification_result": state.transient.get("verification_result"),
         })
-        if telemetry: telemetry.emit("execution_completed", {"status": state.status.value}, round_number=round_id)
+        if telemetry:
+            telemetry.emit("execution_completed", {
+                "status": state.status.value,
+                "error": state.transient.get("error"),
+                "budget_exhaustion": state.transient.get("budget_exhaustion"),
+            }, round_number=round_id)
         return state, obs
 
     def recover(self, task_id: str) -> TaskState:
@@ -341,7 +404,7 @@ class Orchestrator:
         checkpoint, _ = self.store.load_recovery_checkpoint(task_id, recovery_id)
         telemetry = TelemetryCollector(self.store.root, checkpoint.persistent_task_id or task_id,
             execution_id=checkpoint.telemetry_execution_id,
-            metadata={"provider": self.config.provider, "model": self.config.llm_model})
+            metadata=_provider_metadata(self.config))
         telemetry.emit("recovery_started", {"runtime_task_id": task_id})
         started = perf_counter()
         try:
@@ -417,10 +480,13 @@ class Orchestrator:
     ) -> tuple[PersistentTaskState, list[tuple[TaskState, ObservationBundle]]]:
         run_started = perf_counter()
         self.last_run_trace = None
-        shared_budget = budget or BudgetLedger(command_timeout_seconds=self.config.command_timeout_seconds)
+        shared_budget = budget or BudgetLedger(
+            command_timeout_seconds=self.config.command_timeout_seconds,
+            max_token_estimate=self.config.max_token_estimate,
+        )
         run_id = uuid4().hex
         telemetry = TelemetryCollector(self.store.root, task_id,
-            metadata={"provider": self.config.provider, "model": self.config.llm_model})
+            metadata=_provider_metadata(self.config))
         telemetry.emit("execution_started", {"provider": self.config.provider})
         progress = create_progress_state(task_id, issue)
         self.store.save_progress(progress)
@@ -495,7 +561,7 @@ class Orchestrator:
                 progress.rounds.append(trace)
             usage = state.transient.get("llm_usage", [])
             provider_usage = summarize_provider_usage(
-                usage, llm_provider_enabled=self.config.provider == "ollama",
+                usage, llm_provider_enabled=self.config.provider in _LLM_PROVIDERS,
             )
             trace.llm_calls = provider_usage.llm_calls
             trace.input_tokens = provider_usage.input_tokens
@@ -505,7 +571,7 @@ class Orchestrator:
             trace.tool_calls = shared_budget.tool_actions - tools_before
             trace.planning_calls = sum(
                 item.get("purpose") == "planning" for item in usage
-            ) if self.config.provider == "ollama" else 0
+            ) if self.config.provider in _LLM_PROVIDERS else 0
             trace.verification_calls = 1 + int("verification_result" in state.transient)
             trace.execution_time_seconds = perf_counter() - started
             trace.planning_result = "accepted" if state.plan is not None else "failed"
@@ -542,9 +608,44 @@ class Orchestrator:
             verification_result=(progress.rounds[-1].verification_result if progress.rounds else None),
             run_id=run_id,
         )
-        telemetry.emit("execution_completed", {"status": progress.status.value})
+        final_status = progress.status.value
+        final_state = rounds[-1][0] if rounds else None
+        if final_state is not None and final_state.status == Lifecycle.BUDGET_EXHAUSTED:
+            final_status = Lifecycle.BUDGET_EXHAUSTED.value
+        telemetry.emit("execution_completed", {
+            "status": final_status,
+            "error": final_state.transient.get("error") if final_state else None,
+            "budget_exhaustion": final_state.transient.get("budget_exhaustion") if final_state else None,
+        })
         telemetry.write_summary()
         return progress, rounds
+
+    @staticmethod
+    def _budget_exhaustion_payload(state: TaskState, error: BudgetExceeded) -> dict:
+        payload = error.to_dict()
+        payload["budget_snapshot"] = state.budget.budget_snapshot()
+        state.transient["budget_exhaustion"] = payload
+        state.transient["error"] = str(error)
+        return payload
+
+    @staticmethod
+    def _emit_recorded_planning_failure(
+        state: TaskState, telemetry: TelemetryCollector, round_id: int, *, error: Exception | None = None,
+    ) -> None:
+        usages = state.transient.get("llm_usage", [])
+        usage = usages[-1] if usages and usages[-1].get("purpose") == "planning" else None
+        if usage is None:
+            return
+        measurement = (
+            "provider_reported" if usage.get("usage_available") is True
+            else "estimated" if usage.get("estimated_tokens") is not None
+            else "unavailable"
+        )
+        telemetry.emit("llm_invocation_completed", {
+            "role": "planning", "success": usage.get("success", False),
+            "usage": usage, "token_measurement_source": measurement,
+            "error": type(error).__name__ if error else usage.get("error"),
+        }, round_number=round_id)
 
     def _save_event(self, state: TaskState, event_type: str, payload=None):
         self.store.save(state)

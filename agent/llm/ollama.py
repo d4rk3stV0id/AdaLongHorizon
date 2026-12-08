@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import socket
 import urllib.error
 import urllib.request
@@ -32,6 +31,35 @@ class OllamaProvider:
         self.model = model
         self.timeout = timeout
         self.think = think
+        self._thinking_supported: bool | None = None
+        self._thinking_capability_checked = False
+
+    def _check_thinking_capability(self) -> bool | None:
+        """Read Ollama's per-model thinking metadata when available."""
+        if self._thinking_capability_checked:
+            return self._thinking_supported
+        self._thinking_capability_checked = True
+        req = urllib.request.Request(
+            f"{self.host}/api/show",
+            data=json.dumps({"model": self.model}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            thinking = data.get("thinking") if isinstance(data, dict) else None
+            values = thinking.get("values") if isinstance(thinking, dict) else None
+            if isinstance(values, list):
+                self._thinking_supported = any(
+                    value is True or isinstance(value, str) and bool(value.strip())
+                    for value in values
+                )
+        except Exception:
+            # Older Ollama versions may not expose thinking metadata. In that
+            # case, try the documented chat option and use its bounded fallback.
+            self._thinking_supported = None
+        return self._thinking_supported
 
     def chat(
         self,
@@ -40,13 +68,15 @@ class OllamaProvider:
         options: dict[str, Any] | None = None,
     ) -> LLMResponse:
         """Send a chat request to Ollama and parse structured JSON output and telemetry."""
+        thinking_supported = self._check_thinking_capability() if self.think else False
+        effective_thinking = self.think and thinking_supported is not False
         url = f"{self.host}/api/chat"
         payload = {
             "model": self.model,
             "messages": messages,
             "format": format,
             "stream": False,
-            "think": self.think,
+            "think": effective_thinking,
             "options": options or {"temperature": 0.0},
         }
 
@@ -66,13 +96,46 @@ class OllamaProvider:
                     raise LLMResponseError(f"Ollama returned malformed JSON: {exc}") from exc
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
+            # Older servers or model templates may reject the optional thinking
+            # control. Retry exactly once without it only for an explicit
+            # unsupported-thinking error; unrelated HTTP errors keep their usual path.
+            lowered = body.lower()
+            if effective_thinking and exc.code == 400 and "think" in lowered and any(
+                phrase in lowered for phrase in ("unsupported", "not support", "unknown field", "invalid")
+            ):
+                payload["think"] = False
+                fallback = urllib.request.Request(
+                    url, data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                try:
+                    with urllib.request.urlopen(fallback, timeout=self.timeout) as resp:
+                        raw_bytes = resp.read()
+                        raw_response = json.loads(raw_bytes.decode("utf-8"))
+                except urllib.error.HTTPError as retry_exc:
+                    retry_body = retry_exc.read().decode("utf-8", errors="replace")
+                    raise LLMResponseError(f"Ollama HTTP {retry_exc.code}: {retry_body}") from retry_exc
+                except (urllib.error.URLError, socket.timeout, TimeoutError) as retry_exc:
+                    raise LLMConnectionError(f"Failed to connect to Ollama at {self.host}: {retry_exc}") from retry_exc
+                parsed = self._parse_chat_response(raw_response)
+                parsed.effective_thinking = False
+                parsed.reasoning_config = "unsupported_fallback_disabled"
+                return parsed
             raise LLMResponseError(f"Ollama HTTP {exc.code}: {body}") from exc
         except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
             raise LLMConnectionError(
                 f"Failed to connect to Ollama at {self.host}: {exc}"
             ) from exc
 
-        return self._parse_chat_response(raw_response)
+        parsed = self._parse_chat_response(raw_response)
+        parsed.effective_thinking = (
+            effective_thinking if not self.think or thinking_supported is not None else None
+        )
+        if self.think and thinking_supported is False:
+            parsed.reasoning_config = "unsupported_disabled"
+        elif self.think and thinking_supported is None:
+            parsed.reasoning_config = "enabled_capability_unknown"
+        return parsed
 
     def _parse_chat_response(self, raw: dict[str, Any]) -> LLMResponse:
         """Extract structured JSON and token metadata from raw Ollama response."""
@@ -88,13 +151,6 @@ class OllamaProvider:
         if not isinstance(content, str):
             raise LLMResponseError("Ollama message content must be a string")
         content = content.strip()
-
-        # If content is empty but model emitted a thinking trace, check if JSON was emitted there
-        if not content and message.get("thinking"):
-            thinking = message["thinking"]
-            json_match = re.search(r"\{[\s\S]*\}", thinking)
-            if json_match:
-                content = json_match.group(0).strip()
 
         if not content:
             raise LLMResponseError("Model returned an empty response")
@@ -140,6 +196,7 @@ class OllamaProvider:
             output_tokens=output_tokens,
             total_tokens=prompt_tokens + output_tokens,
             duration_ms=duration_ms,
+            duration_source="provider_reported",
             model=model,
             provider="ollama",
             done=done,
@@ -148,6 +205,8 @@ class OllamaProvider:
             eval_duration_ms=round(eval_duration_ns / 1_000_000, 2),
             thinking=message.get("thinking") if isinstance(message.get("thinking"), str) else None,
             usage_available="prompt_eval_count" in raw and "eval_count" in raw,
+            effective_thinking=self.think,
+            reasoning_config="enabled" if self.think else "disabled",
         )
 
     def propose_action(
@@ -158,6 +217,13 @@ class OllamaProvider:
         state: TaskState,
     ) -> LLMResponse:
         """Propose an action for the current step formatted as structured JSON."""
+        return self.chat(self.build_action_messages(issue, step, snapshot, state), format="json")
+
+    @staticmethod
+    def build_action_messages(
+        issue: IssueSpec, step: PlanStep, snapshot: RepositorySnapshot, state: TaskState,
+    ) -> list[dict[str, str]]:
+        """Build the provider-neutral action prompt shared by model adapters."""
         system_prompt = (
             "You are a software engineering assistant. "
             "Respond only with one JSON object representing the next action. "
@@ -198,7 +264,7 @@ class OllamaProvider:
             {"role": "user", "content": user_prompt},
         ]
 
-        return self.chat(messages, format="json")
+        return messages
 
     def propose_plan(
         self,
@@ -209,6 +275,20 @@ class OllamaProvider:
         response_schema: dict[str, Any],
     ) -> LLMResponse:
         """Generate a JSON-Schema-constrained plan proposal with bounded context."""
+        return self.chat(
+            self.build_plan_messages(issue, snapshot, state, budget),
+            format=response_schema,
+            options={"temperature": 0.0, "num_predict": 1536},
+        )
+
+    @staticmethod
+    def build_plan_messages(
+        issue: IssueSpec,
+        snapshot: RepositorySnapshot,
+        state: TaskState,
+        budget: BudgetLedger,
+    ) -> list[dict[str, str]]:
+        """Build the provider-neutral planning prompt shared by model adapters."""
         files_context = "\n".join(snapshot.files[:100])
         instructions = "\n\n".join(
             f"--- {path} ---\n{text[:8000]}"
@@ -252,8 +332,4 @@ class OllamaProvider:
             {"role": "user", "content": user_prompt + "\n\nBudget available for this run: "
              + json.dumps(budget_context)},
         ]
-        return self.chat(
-            messages,
-            format=response_schema,
-            options={"temperature": 0.0, "num_predict": 1536},
-        )
+        return messages
