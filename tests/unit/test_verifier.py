@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 
 def _api():
     from agent.models import ExecutionRecord, ToolResult
@@ -143,6 +145,48 @@ def test_verifier_rejects_incomplete_or_malformed_input(tmp_path: Path):
     _assert_rejected(verifier.verify(repo, [], _test_success(ToolResult)), VerificationStatus)
     _assert_rejected(verifier.verify(repo, [], None), VerificationStatus)
     _assert_rejected(verifier.verify(repo, [object()], _test_success(ToolResult)), VerificationStatus)
+
+
+def test_zero_mutations_without_prior_verified_provenance_is_rejected_even_when_tests_pass(tmp_path: Path):
+    _, RepositoryAdapter, ToolResult, VerificationStatus, Verifier = _api()
+    result = Verifier().verify(RepositoryAdapter(tmp_path), [], _test_success(ToolResult))
+
+    _assert_rejected(result, VerificationStatus)
+    check = next(item for item in result.checks if item.name == "execution_records_present")
+    assert check.evidence["current_round_count"] == 0
+    assert check.evidence["prior_verified_mutation"] is False
+
+
+def test_zero_mutations_with_prior_verified_provenance_and_passing_tests_is_accepted(tmp_path: Path):
+    _, RepositoryAdapter, ToolResult, VerificationStatus, Verifier = _api()
+    result = Verifier().verify(
+        RepositoryAdapter(tmp_path), [], _test_success(ToolResult),
+        has_prior_verified_mutation=True,
+    )
+
+    assert result.status == VerificationStatus.VERIFIED
+    check = next(item for item in result.checks if item.name == "execution_records_present")
+    assert check.passed
+    assert check.evidence["prior_verified_mutation"] is True
+    assert check.evidence["prior_provenance_applies"] is True
+    assert next(item for item in result.checks if item.name == "relevant_tests_passed").passed
+
+
+@pytest.mark.parametrize("test_result", [
+    None,
+    pytest.param("failed", id="failing-command"),
+])
+def test_prior_verified_provenance_still_requires_current_passing_tests(tmp_path: Path, test_result):
+    _, RepositoryAdapter, ToolResult, VerificationStatus, Verifier = _api()
+    result = ToolResult("run_command", False, exit_code=1) if test_result == "failed" else None
+
+    result = Verifier().verify(
+        RepositoryAdapter(tmp_path), [], result, has_prior_verified_mutation=True,
+    )
+
+    _assert_rejected(result, VerificationStatus)
+    check = next(item for item in result.checks if item.name == "execution_records_present")
+    assert not check.passed
 
 
 def test_verifier_rejects_unsupported_action_type(tmp_path: Path):

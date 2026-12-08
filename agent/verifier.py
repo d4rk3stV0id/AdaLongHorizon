@@ -69,6 +69,7 @@ class Verifier:
         repository: RepositoryAdapter,
         execution_records: list[ExecutionRecord],
         test_result: ToolResult | None,
+        has_prior_verified_mutation: bool = False,
     ) -> VerificationResult:
         checks: list[VerificationCheck] = []
         failures: list[str] = []
@@ -81,13 +82,34 @@ class Verifier:
             if not passed:
                 failures.append(f"{name}: {detail}")
 
-        valid_records = isinstance(execution_records, list) and any(
-            isinstance(record, ExecutionRecord) and record.active for record in execution_records
+        current_round_count = sum(
+            isinstance(record, ExecutionRecord) and record.active
+            for record in execution_records
+        ) if isinstance(execution_records, list) else 0
+        tests_passed = (
+            isinstance(test_result, ToolResult)
+            and test_result.operation == "run_command"
+            and test_result.success
+            and test_result.exit_code == 0
         )
+        prior_provenance_applies = (
+            isinstance(execution_records, list)
+            and current_round_count == 0
+            and has_prior_verified_mutation is True
+            and tests_passed
+        )
+        valid_records = isinstance(execution_records, list) and current_round_count > 0
         record_check(
-            "execution_records_present", valid_records,
-            "at least one executed file mutation is required" if not valid_records else "execution records were provided",
-            count=len(execution_records) if isinstance(execution_records, list) else None,
+            "execution_records_present", valid_records or prior_provenance_applies,
+            "at least one executed file mutation or eligible prior verified mutation is required"
+            if not (valid_records or prior_provenance_applies) else (
+                "execution records were provided" if valid_records
+                else "prior verified mutation provenance and current passing tests were provided"
+            ),
+            count=current_round_count,
+            current_round_count=current_round_count,
+            prior_verified_mutation=bool(has_prior_verified_mutation),
+            prior_provenance_applies=prior_provenance_applies,
         )
 
         if isinstance(execution_records, list):
@@ -199,7 +221,6 @@ class Verifier:
                     )
 
         tests_valid = isinstance(test_result, ToolResult) and test_result.operation == "run_command"
-        tests_passed = tests_valid and test_result.success and test_result.exit_code == 0
         record_check(
             "relevant_tests_passed", tests_passed,
             "test command result is missing, malformed, or unsuccessful" if not tests_passed else "test command succeeded",

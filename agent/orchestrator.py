@@ -83,6 +83,7 @@ class Orchestrator:
         round_id: int = 1,
         contract: BoundedExecutionContract | None = None,
         telemetry: TelemetryCollector | None = None,
+        has_prior_verified_mutation: bool = False,
     ) -> tuple[TaskState, ObservationBundle]:
         task_id = uuid4().hex
         created_telemetry = telemetry is None
@@ -96,11 +97,13 @@ class Orchestrator:
             if persistent_state is None:
                 result = self._run_with_ownership(
                     issue, budget, persistent_state, requirement_checks, round_id, contract, task_id, collector,
+                    has_prior_verified_mutation,
                 )
             else:
                 with self.store.task_lock(persistent_state.task_id):
                     result = self._run_with_ownership(
                         issue, budget, persistent_state, requirement_checks, round_id, contract, task_id, collector,
+                        has_prior_verified_mutation,
                     )
             if created_telemetry:
                 collector.write_summary()
@@ -111,6 +114,7 @@ class Orchestrator:
         persistent_state: PersistentTaskState | None,
         requirement_checks: dict[str, list[str]] | None, round_id: int,
         contract: BoundedExecutionContract | None, task_id: str, telemetry: TelemetryCollector,
+        has_prior_verified_mutation: bool,
     ) -> tuple[TaskState, ObservationBundle]:
         state = TaskState(
             issue,
@@ -165,6 +169,7 @@ class Orchestrator:
                 persistent_state=persistent_state,
                 requirement_checks=requirement_checks,
                 round_id=round_id, contract=contract, telemetry=telemetry,
+                has_prior_verified_mutation=has_prior_verified_mutation,
             )
         except BudgetExceeded as exc:
             if state.status not in {Lifecycle.COMPLETED, Lifecycle.BLOCKED, Lifecycle.FAILED, Lifecycle.BUDGET_EXHAUSTED}:
@@ -207,6 +212,7 @@ class Orchestrator:
         requirement_checks: dict[str, list[str]] | None = None,
         round_id: int = 1,
         contract: BoundedExecutionContract | None = None, telemetry: TelemetryCollector | None = None,
+        has_prior_verified_mutation: bool = False,
     ) -> tuple[TaskState, ObservationBundle]:
         try:
             # Seed obs.execution_records from recovered records if any
@@ -328,7 +334,10 @@ class Orchestrator:
             state.budget.record("tool")
             test_result = self.repository.run_command(test_command, timeout=state.budget.command_timeout_seconds)
             obs.results.append(test_result)
-            verification = self.verifier.verify(self.repository, obs.execution_records, test_result)
+            verification = self.verifier.verify(
+                self.repository, obs.execution_records, test_result,
+                has_prior_verified_mutation=has_prior_verified_mutation,
+            )
             if telemetry: telemetry.emit("verification_completed", {"status": verification.status.value,
                 "failure_count": len(verification.failures), "local_duration_ms": round((perf_counter() - verification_started) * 1000, 3), "duration_source": "locally_measured"}, round_number=round_id)
             obs.audit_result = verification
@@ -527,6 +536,7 @@ class Orchestrator:
             state, observations = self.run(
                 contract.to_issue(progress.issue), shared_budget, persistent_state=progress,
                 round_id=contract.round_id, contract=contract, telemetry=telemetry,
+                has_prior_verified_mutation=bool(progress.artifacts),
             )
             rounds.append((state, observations))
             verification = observations.audit_result

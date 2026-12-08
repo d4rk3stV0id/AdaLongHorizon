@@ -210,6 +210,14 @@ def test_persistent_run_reloads_verified_state_between_two_fresh_rounds(git_repo
     assert all(state is not other_state for state, _ in rounds for other_state, _ in rounds if state is not other_state)
     assert [item.status for item in progress.requirements] == [RequirementStatus.COMPLETED, RequirementStatus.COMPLETED]
     assert progress.status.value == "completed"
+    second_verification = rounds[1][1].audit_result
+    provenance_check = next(
+        check for check in second_verification.checks
+        if check.name == "execution_records_present"
+    )
+    assert provenance_check.passed
+    assert provenance_check.evidence["prior_verified_mutation"] is True
+    assert next(check for check in second_verification.checks if check.name == "relevant_tests_passed").passed
 
 
 def test_mea_loop_uses_explicit_decisions_and_fresh_bounded_contracts(git_repo: Path):
