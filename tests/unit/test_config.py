@@ -16,6 +16,19 @@ def test_load_config_defaults(tmp_path, monkeypatch):
     assert config.command_timeout_seconds == 30.0
     assert config.provider == "deterministic"
     assert config.max_token_estimate == 20_000
+    assert config.context_mode == "baseline"
+
+
+def test_context_mode_config_accepts_compact_and_rejects_unknown(tmp_path, monkeypatch):
+    monkeypatch.setenv("ADA_CONTEXT_MODE", "compact")
+    assert load_config(tmp_path).context_mode == "compact"
+    monkeypatch.setenv("ADA_CONTEXT_MODE", "aggressive")
+    import pytest
+    with pytest.raises(ValueError, match="ADA_CONTEXT_MODE"):
+        load_config(tmp_path)
+    from agent.models import AgentConfig
+    with pytest.raises(ValueError, match="context_mode"):
+        AgentConfig(workspace=str(tmp_path), context_mode="other")
 
 
 def test_load_config_env_overrides(tmp_path):

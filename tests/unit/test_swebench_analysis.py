@@ -13,7 +13,7 @@ from agent.benchmarks import analysis
 REVISION = "pinned-data-revision"
 
 
-def _write_experiment(root: Path, treatment: str, trials: list[dict], *, dirty=False) -> Path:
+def _write_experiment(root: Path, treatment: str, trials: list[dict], *, dirty=False, context_mode="baseline") -> Path:
     entries = []
     for index, trial in enumerate(trials, start=1):
         instance_id = trial["instance_id"]
@@ -29,7 +29,7 @@ def _write_experiment(root: Path, treatment: str, trials: list[dict], *, dirty=F
             "git_commit": "c" * 40,
             "git_dirty": trial.get("git_dirty", dirty),
             "budget_enforcement": "post_call_soft_cap",
-            "agent_configuration": {"provider": "ollama", "llm_model": "mock-model"},
+            "agent_configuration": {"provider": "ollama", "llm_model": "mock-model", "context_mode": context_mode},
             "agent_task_id": f"task-{instance_id}-{trial_index}",
             "internal_verification": {"verified": trial.get("internal_verified", False)},
         }
@@ -72,6 +72,7 @@ def _write_experiment(root: Path, treatment: str, trials: list[dict], *, dirty=F
     manifest = {
         "experiment_id": f"exp-{treatment}",
         "treatment": treatment,
+        "context_mode": context_mode,
         "dataset_revision": REVISION,
         "git_commit": "c" * 40,
         "git_dirty": dirty,
@@ -81,6 +82,7 @@ def _write_experiment(root: Path, treatment: str, trials: list[dict], *, dirty=F
             "treatment": treatment,
             "provider": "ollama",
             "llm_model": "mock-model",
+            "context_mode": context_mode,
             "dataset_revision": REVISION,
         },
         "trials": entries,
@@ -118,6 +120,7 @@ def test_join_keeps_internal_and_official_verdicts_separate(tmp_path):
     result = analysis.load_and_validate_experiment(experiment, evaluation)
     row = result["trials"][0]
     assert row["internal_verified"] is False
+    assert row["context_mode"] == "baseline"
     assert row["official_graded"] is True
     assert row["official_resolved"] is True
     assert row["patch_successfully_applied"] is True
@@ -126,6 +129,15 @@ def test_join_keeps_internal_and_official_verdicts_separate(tmp_path):
     assert row["provider_total_tokens"] == 100
     assert row["duration_ms"] == 500
     assert "GOLD PATCH" not in json.dumps(result)
+
+
+def test_reports_compact_context_mode_in_trial_and_experiment_metadata(tmp_path):
+    experiment = _write_experiment(tmp_path / "exp", "compact-test", [
+        {"instance_id": "org__repo-compact"},
+    ], context_mode="compact")
+    result = analysis.load_and_validate_experiment(experiment)
+    assert result["experiment"]["context_mode"] == "compact"
+    assert result["trials"][0]["context_mode"] == "compact"
 
 
 def test_discovers_nested_instance_report_under_escaped_model_directory(tmp_path):

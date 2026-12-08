@@ -162,7 +162,7 @@ def test_run_task_uses_artifact_defaults_and_keeps_verdicts_separate(tmp_path, g
     config = AgentConfig(workspace=".", provider="ollama", llm_model="mock-model")
 
     result = swebench.run_swebench_task(
-        task, config=config, provider=DeterministicProvider(),
+        task, config=config, provider=DeterministicProvider(), context_mode="compact",
     )
 
     assert result.run_status == "completed"
@@ -178,6 +178,7 @@ def test_run_task_uses_artifact_defaults_and_keeps_verdicts_separate(tmp_path, g
     manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
     assert manifest["base_commit"] == base_commit
     assert manifest["model_name_or_path"] == "ollama__mock-model"
+    assert manifest["agent_configuration"]["context_mode"] == "compact"
     assert ["fetch", "--quiet", "--depth", "1", "origin", base_commit] in git_calls
     assert ["checkout", "--quiet", "--detach", "FETCH_HEAD"] in git_calls
     assert manifest["dataset_revision"] == swebench.DEFAULT_SWEBENCH_VERIFIED_REVISION

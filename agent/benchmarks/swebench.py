@@ -243,6 +243,7 @@ def run_swebench_task(
     max_token_estimate: int | None = None,
     max_rounds: int | None = None,
     max_replans: int | None = None,
+    context_mode: str | None = None,
     thinking: bool | str | None = None,
     dataset: str = DATASET_ID,
     provider: Any | None = None,
@@ -310,6 +311,10 @@ def run_swebench_task(
         config_updates["max_rounds"] = max_rounds
     if max_replans is not None:
         config_updates["max_replans"] = max_replans
+    if context_mode is not None:
+        if context_mode not in {"baseline", "compact"}:
+            raise ValueError("context_mode must be 'baseline' or 'compact'")
+        config_updates["context_mode"] = context_mode
     effective_provider = config_updates.get("provider", base_config.provider)
     if thinking is not None:
         if effective_provider == "ollama":

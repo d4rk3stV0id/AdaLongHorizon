@@ -15,6 +15,7 @@ from typing import Any, Iterable
 
 _TRIAL_FIELDS = [
     "experiment_id", "treatment", "instance_id", "trial_index", "provider", "llm_model",
+    "context_mode",
     "dataset_revision", "base_commit", "git_commit", "git_dirty", "budget_enforcement",
     "run_status", "telemetry_status", "failure_category", "internal_verified", "patch_non_empty",
     "patch_sha256", "official_graded", "official_resolved", "patch_successfully_applied",
@@ -202,6 +203,7 @@ def _trial_record(
     run_status = (run or {}).get("run_status", entry.get("run_status"))
     provider = agent_config.get("provider", spec.get("provider"))
     llm_model = agent_config.get("llm_model", spec.get("llm_model"))
+    context_mode = agent_config.get("context_mode", manifest.get("context_mode", spec.get("context_mode", "baseline")))
     dataset_revision = (run or {}).get("dataset_revision", manifest.get("dataset_revision", spec.get("dataset_revision")))
     expected_revision = manifest.get("dataset_revision", spec.get("dataset_revision"))
     if expected_revision is not None and dataset_revision != expected_revision:
@@ -243,6 +245,7 @@ def _trial_record(
         "trial_index": trial_index,
         "provider": provider,
         "llm_model": llm_model,
+        "context_mode": context_mode,
         "dataset_revision": dataset_revision,
         "base_commit": (run or {}).get("base_commit"),
         "git_commit": (run or {}).get("git_commit", manifest.get("git_commit")),
@@ -314,6 +317,8 @@ def load_and_validate_experiment(
                                       if isinstance(manifest.get("experiment_spec"), dict) else None),
         "treatment": manifest.get("treatment", (manifest.get("experiment_spec") or {}).get("treatment")
                                    if isinstance(manifest.get("experiment_spec"), dict) else None),
+        "context_mode": manifest.get("context_mode", (manifest.get("experiment_spec") or {}).get("context_mode", "baseline")
+                                    if isinstance(manifest.get("experiment_spec"), dict) else "baseline"),
         "dataset_revision": manifest.get("dataset_revision", (manifest.get("experiment_spec") or {}).get("dataset_revision")
                                           if isinstance(manifest.get("experiment_spec"), dict) else None),
         "git_commit": manifest.get("git_commit"),

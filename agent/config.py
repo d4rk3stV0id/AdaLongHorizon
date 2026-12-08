@@ -15,6 +15,9 @@ def load_config(workspace: str | Path = ".") -> AgentConfig:
     think_value = os.getenv("ADA_OLLAMA_THINK", "false").strip().lower()
     if think_value not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
         raise ValueError("ADA_OLLAMA_THINK must be a boolean value")
+    context_mode = os.getenv("ADA_CONTEXT_MODE", "baseline").strip().lower()
+    if context_mode not in {"baseline", "compact"}:
+        raise ValueError("ADA_CONTEXT_MODE must be 'baseline' or 'compact'")
     return AgentConfig(workspace=str(Path(workspace).resolve()),
                        state_dir=os.getenv("ADA_AGENT_STATE_DIR") or default_state_dir(),
                        command_timeout_seconds=float(os.getenv("ADA_AGENT_COMMAND_TIMEOUT", "30")),
@@ -29,4 +32,5 @@ def load_config(workspace: str | Path = ".") -> AgentConfig:
                        max_replans=int(os.getenv("ADA_AGENT_MAX_REPLANS", "2")),
                        max_safe_retries=int(os.getenv("ADA_AGENT_MAX_SAFE_RETRIES", "1")),
                        no_progress_threshold=int(os.getenv("ADA_AGENT_NO_PROGRESS_THRESHOLD", "2")),
-                       max_token_estimate=int(os.getenv("ADA_AGENT_MAX_TOKEN_ESTIMATE", "20000")))
+                       max_token_estimate=int(os.getenv("ADA_AGENT_MAX_TOKEN_ESTIMATE", "20000")),
+                       context_mode=context_mode)

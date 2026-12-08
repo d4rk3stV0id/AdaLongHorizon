@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from .artifacts import default_state_dir
@@ -605,3 +605,8 @@ class AgentConfig:
     max_safe_retries: int = 1
     no_progress_threshold: int = 2
     max_token_estimate: int = 20_000
+    context_mode: Literal["baseline", "compact"] = "baseline"
+
+    def __post_init__(self) -> None:
+        if self.context_mode not in {"baseline", "compact"}:
+            raise ValueError("context_mode must be 'baseline' or 'compact'")

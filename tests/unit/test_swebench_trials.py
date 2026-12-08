@@ -85,6 +85,11 @@ def test_spec_rejects_invalid_cohort_settings(overrides, message):
         _spec(**overrides)
 
 
+def test_spec_rejects_invalid_context_mode():
+    with pytest.raises(ValueError, match="context_mode"):
+        _spec(context_mode="aggressive")
+
+
 def test_failed_trial_is_recorded_and_remaining_trials_continue(tmp_path, monkeypatch):
     loader, runner = _mocks(monkeypatch, fail_instance="sample__repo-1")
     manifest_path = trials.run_experiment_batch(
@@ -110,6 +115,7 @@ def test_manifest_and_combined_predictions_include_provenance_and_paths(tmp_path
     assert manifest["dataset_revision"] == "pinned-revision"
     assert manifest["experiment_spec"]["dataset_revision"] == "pinned-revision"
     assert manifest["budget_enforcement"] == "post_call_soft_cap"
+    assert manifest["context_mode"] == "baseline"
     assert len(manifest["trials"]) == 4
     for entry in manifest["trials"]:
         for key in ("run_json", "model_patch", "predictions_jsonl"):
@@ -119,6 +125,22 @@ def test_manifest_and_combined_predictions_include_provenance_and_paths(tmp_path
         predictions = [json.loads(line) for line in combined_path.read_text(encoding="utf-8").splitlines()]
         assert len(predictions) == 2
         assert all(set(row) == {"instance_id", "model_name_or_path", "model_patch"} for row in predictions)
+
+
+def test_compact_context_mode_is_passed_to_trials_and_manifest(tmp_path, monkeypatch):
+    calls = []
+    loader, runner = _mocks(monkeypatch)
+    def recording_runner(*args, **kwargs):
+        calls.append((kwargs["context_mode"], kwargs["config"].context_mode))
+        return runner(*args, **kwargs)
+    manifest_path = trials.run_experiment_batch(
+        _spec(instance_ids=["sample__repo-1"], context_mode="compact"), tmp_path / "compact",
+        task_loader=loader, trial_runner=recording_runner,
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert calls == [("compact", "compact")]
+    assert manifest["context_mode"] == "compact"
+    assert manifest["experiment_spec"]["context_mode"] == "compact"
 
 
 def test_single_repeat_exports_predictions_jsonl(tmp_path, monkeypatch):

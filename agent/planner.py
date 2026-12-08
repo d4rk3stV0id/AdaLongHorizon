@@ -80,8 +80,11 @@ def plan_response_schema() -> dict[str, Any]:
 class Planner:
     """Use an injected provider when present; otherwise preserve the deterministic baseline."""
 
-    def __init__(self, provider: LLMProvider | None = None):
+    def __init__(self, provider: LLMProvider | None = None, *, context_mode: str = "baseline"):
+        if context_mode not in {"baseline", "compact"}:
+            raise ValueError("context_mode must be 'baseline' or 'compact'")
         self.provider = provider
+        self.context_mode = context_mode
 
     def create_plan(
         self,
@@ -92,6 +95,7 @@ class Planner:
         persistent_state: PersistentTaskState | None = None,
         contract: BoundedExecutionContract | None = None,
     ) -> Plan:
+        state.transient["context_mode"] = self.context_mode
         if contract is not None:
             state.transient["persistent_context"] = contract.planner_context()
         elif persistent_state is not None:

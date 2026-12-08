@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from ..artifacts import artifact_path
 from ..config import load_config
@@ -46,6 +46,7 @@ class ExperimentSpec:
     repeats: int = 1
     thinking: bool | str | None = None
     allow_dirty_repo: bool = False
+    context_mode: Literal["baseline", "compact"] = "baseline"
 
     def __post_init__(self) -> None:
         for key in ("experiment_id", "treatment", "dataset", "dataset_revision", "llm_model"):
@@ -72,6 +73,8 @@ class ExperimentSpec:
             raise ValueError("budgets must be positive (max_replans may be zero)")
         if not isinstance(self.allow_dirty_repo, bool):
             raise ValueError("allow_dirty_repo must be a boolean")
+        if self.context_mode not in {"baseline", "compact"}:
+            raise ValueError("context_mode must be 'baseline' or 'compact'")
         if self.thinking is not None and not isinstance(self.thinking, (bool, str)):
             raise ValueError("thinking must be a boolean, string, or null")
         if isinstance(self.thinking, str) and not self.thinking.strip():
@@ -166,6 +169,7 @@ def run_experiment_batch(
         max_token_estimate=spec.max_token_estimate,
         max_rounds=spec.max_rounds,
         max_replans=spec.max_replans,
+        context_mode=spec.context_mode,
     )
     if spec.thinking is not None:
         if spec.provider == "ollama":
@@ -210,6 +214,7 @@ def run_experiment_batch(
                     max_token_estimate=spec.max_token_estimate,
                     max_rounds=spec.max_rounds,
                     max_replans=spec.max_replans,
+                    context_mode=spec.context_mode,
                     thinking=spec.thinking,
                 )
                 entry["run_status"] = getattr(result, "run_status", "completed")
@@ -239,6 +244,7 @@ def run_experiment_batch(
     manifest = {
         "schema_version": 1,
         "experiment_spec": asdict(spec),
+        "context_mode": spec.context_mode,
         "dataset_revision": spec.dataset_revision,
         "git_commit": git_commit,
         "git_dirty": git_dirty,

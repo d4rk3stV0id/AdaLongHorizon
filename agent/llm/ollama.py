@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import urllib.error
 import urllib.request
@@ -11,6 +12,207 @@ from typing import Any
 from ..errors import LLMConnectionError, LLMResponseError
 from ..models import BudgetLedger, IssueSpec, PlanStep, RepositorySnapshot, TaskState
 from .base import LLMResponse
+
+
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_PATH_HINT = re.compile(r"(?<![\w.-])(?:[\w.-]+[\\/])+[\w.-]+(?:\.py|\.toml|\.yml|\.yaml|\.json|\.md)?")
+_STATIC_DOCS = {"readme.md", "contributing.md", "code_of_conduct.md", "license", "license.md"}
+
+
+def _compact_text(value: Any, limit: int = 1800) -> str:
+    """Remove hidden HTML comments and bound prose included in compact prompts."""
+    text = _HTML_COMMENT.sub(" ", str(value or ""))
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0].rstrip() + " …[trimmed]"
+    return text
+
+
+def _path_hints(*values: Any) -> set[str]:
+    text = " ".join(str(value or "") for value in values)
+    hints = {match.group(0).replace("\\", "/").lower() for match in _PATH_HINT.finditer(text)}
+    hints.update(token.lower() for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", text))
+    return hints
+
+
+def _relevant_paths(paths: list[str], hints: set[str], limit: int, *, omit_docs: bool = False) -> list[str]:
+    indexed = list(dict.fromkeys(str(path) for path in paths if path))
+    def score(path: str) -> tuple[int, int]:
+        normalized = path.replace("\\", "/").lower()
+        if omit_docs and normalized.rsplit("/", 1)[-1] in _STATIC_DOCS:
+            return (-100, -indexed.index(path))
+        basename = normalized.rsplit("/", 1)[-1]
+        value = 0
+        if normalized in hints:
+            value += 100
+        value += sum(6 for hint in hints if "/" not in hint and len(hint) > 3 and hint in basename)
+        value += sum(4 for hint in hints if "/" in hint and (hint in normalized or normalized in hint))
+        if basename == "agents.md":
+            value += 20
+        if basename.endswith(".py"):
+            value += 2
+        return value, -indexed.index(path)
+    return [path for path in sorted(indexed, key=score, reverse=True) if score(path)[0] >= 0][:limit]
+
+
+def _compact_requirements(issue: IssueSpec, persistent: Any = None) -> list[str]:
+    issue_text = _compact_text(issue.description, 4500)
+    issue_key = " ".join(issue_text.lower().split())
+    criteria: list[str] = []
+    seen = {issue_key} if issue_key else set()
+    for item in issue.acceptance_criteria:
+        compact = _compact_text(item, 500)
+        key = " ".join(compact.lower().split())
+        if compact and key not in seen and key not in issue_key and issue_key not in key:
+            criteria.append(compact)
+            seen.add(key)
+    return criteria
+
+
+def _compact_persistent_context(persistent: Any, issue: IssueSpec) -> dict[str, Any] | None:
+    if not isinstance(persistent, dict):
+        return None
+    issue_key = " ".join(_compact_text(issue.description, 4500).lower().split())
+    pending = []
+    raw_pending = persistent.get("pending_requirements", [])
+    for item in raw_pending[:8] if isinstance(raw_pending, list) else []:
+        if isinstance(item, dict):
+            requirement_id = item.get("requirement_id", item.get("id"))
+            description = _compact_text(item.get("description"), 4500)
+            normalized = " ".join(description.lower().split())
+            record = {"requirement_id": requirement_id}
+            if normalized and normalized != issue_key and normalized not in issue_key and issue_key not in normalized:
+                record["description"] = _compact_text(description, 350)
+            else:
+                record["reference"] = "issue description above"
+            pending.append(record)
+        elif item:
+            description = _compact_text(item, 4500)
+            normalized = " ".join(description.lower().split())
+            pending.append({"reference": "issue description above"} if normalized and normalized in issue_key
+                           else {"description": _compact_text(description, 350)})
+    return {
+        "pending_requirements": pending,
+        "verified_facts": [_compact_text(item, 250) for item in persistent.get("verified_facts", [])[:5]],
+        "constraints": [_compact_text(item, 250) for item in persistent.get("constraints", [])[:5]],
+        "artifacts": [_compact_text(item, 180) for item in persistent.get("artifacts", [])[:5]],
+    }
+
+
+def _compact_replanning_context(context: Any) -> dict[str, Any]:
+    if not isinstance(context, dict):
+        return {}
+    contract = context.get("contract") if isinstance(context.get("contract"), dict) else {}
+    subgoals = []
+    for item in context.get("remaining_subgoals", [])[:8] if isinstance(context.get("remaining_subgoals"), list) else []:
+        if isinstance(item, dict):
+            subgoals.append({key: _compact_text(item.get(key), 400) if key in {"objective", "description"}
+                             else item.get(key) for key in ("step_id", "objective", "description", "expected_files", "action_type")
+                             if item.get(key) is not None})
+    outcomes = []
+    for item in context.get("recent_outcomes", [])[-3:] if isinstance(context.get("recent_outcomes"), list) else []:
+        if isinstance(item, dict):
+            outcomes.append({key: (_compact_text(item.get(key), 400) if key == "detail" else item.get(key))
+                             for key in ("step_id", "kind", "reason", "detail") if item.get(key) is not None})
+    constraints = contract.get("constraints")
+    if isinstance(constraints, list):
+        constraints = [_compact_text(value, 250) for value in constraints[:6]]
+    elif constraints is not None:
+        constraints = [_compact_text(constraints, 250)]
+    return {
+        "selected_requirement_ids": context.get("selected_requirement_ids", [])[:12],
+        "objective": _compact_text(context.get("objective"), 500),
+        "remaining_subgoals": subgoals,
+        "recent_outcomes": outcomes,
+        "remaining_budget": context.get("remaining_budget", {}),
+        "contract": {
+            **{key: contract.get(key) for key in ("requirement_ids",)
+               if contract.get(key) is not None},
+            **({"verification_condition": _compact_text(contract["verification_condition"], 300)}
+               if contract.get("verification_condition") is not None else {}),
+            **({"constraints": constraints} if constraints is not None else {}),
+        },
+    }
+
+
+def _compact_action_messages(
+    issue: IssueSpec, step: PlanStep, snapshot: RepositorySnapshot, state: TaskState,
+) -> list[dict[str, str]]:
+    system_prompt = (
+        "You are a software engineering assistant. Respond only with one JSON object representing the next action. "
+        "Use exactly one allowed action shape: write_file(path, content), edit_file(path, edits[{old_text,new_text}]), "
+        "or finish(message). Do not add other fields or commentary. Copy old_text exactly and keep edits localized."
+    )
+    hints = _path_hints(issue.title, issue.description, step.objective, step.expected_files,
+                        snapshot.git_status, state.transient.get("replanning_context"))
+    files = _relevant_paths(snapshot.files, hints, 20, omit_docs=True)
+    instruction_items = [(path, text) for path, text in snapshot.instructions.items()
+                         if path.replace("\\", "/").rsplit("/", 1)[-1].lower() not in {"readme.md", "contributing.md"}]
+    instruction_items.sort(key=lambda pair: (0 if pair[0].replace("\\", "/").lower().endswith("agents.md") else 1,
+                                              pair[0].lower()))
+    instructions = "\n\n".join(f"--- {path} ---\n{_compact_text(text, 700)}"
+                                for path, text in instruction_items[:3])[:1800] or "None"
+    issue_description = _compact_text(issue.description, 3500)
+    criteria = _compact_requirements(issue)
+    target_contents = json.dumps(snapshot.target_file_contents, ensure_ascii=False) if snapshot.target_file_contents else "None"
+    files_text = "\n".join(files) if files else "None"
+    user_prompt = (
+        f"Task Issue: {issue.title}\nDescription: {issue_description}\n"
+        f"Acceptance Criteria: {json.dumps(criteria, ensure_ascii=False) if criteria else 'See issue description'}\n\n"
+        f"Current Step: {step.step_id} - {_compact_text(step.objective, 900)}\n"
+        f"Expected Files: {', '.join(step.expected_files) if step.expected_files else 'None'}\n\n"
+        f"Relevant Repository Instructions:\n{instructions}\n\n"
+        f"Relevant Available Files:\n{files_text}\n\n"
+        f"Current contents of expected existing files (preserved in full):\n{target_contents}\n\n"
+        f"Planned Action Type: {step.action_type}\n"
+        "The action type must match the planned action_type exactly. Use edit_file for localized changes and write_file "
+        "only for new files or explicitly requested full replacement. Include all imports required by tests."
+    )
+    return [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+
+
+def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state: TaskState,
+                           budget: BudgetLedger) -> list[dict[str, str]]:
+    replanning = state.transient.get("replanning_context")
+    persistent = state.transient.get("persistent_context")
+    hints = _path_hints(issue.title, issue.description, issue.acceptance_criteria,
+                        snapshot.git_status, replanning, persistent)
+    files = _relevant_paths(snapshot.files, hints, 35, omit_docs=True)
+    instructions_items = [(path, text) for path, text in snapshot.instructions.items()
+                          if path.replace("\\", "/").rsplit("/", 1)[-1].lower() not in {"readme.md", "contributing.md"}]
+    instructions_items.sort(key=lambda pair: (0 if pair[0].replace("\\", "/").lower().endswith("agents.md") else 1,
+                                               pair[0].lower()))
+    instructions = "\n\n".join(f"--- {path} ---\n{_compact_text(text, 600)}"
+                                for path, text in instructions_items[:3])[:1800] or "None"
+    description = _compact_text(issue.description, 600 if replanning else 4500)
+    criteria = _compact_requirements(issue)
+    compact_persistent = _compact_persistent_context(persistent, issue)
+    budget_context = {
+        "remaining_llm_calls": max(0, budget.max_llm_calls - budget.llm_calls),
+        "remaining_tool_actions": max(0, budget.max_tool_actions - budget.tool_actions),
+        "remaining_token_budget": max(0, budget.max_token_estimate - budget.estimated_tokens - budget.actual_tokens),
+    }
+    files_text = "\n".join(files) if files else "None"
+    user_prompt = (
+        f"Issue title: {issue.title}\nIssue description: {description}\n"
+        f"Additional acceptance criteria: {json.dumps(criteria, ensure_ascii=False) if criteria else 'None; use issue description'}\n\n"
+        f"Current task status: {state.status.value}\nCompleted steps: {json.dumps(state.completed_steps)}\n"
+        f"Durable verified context: {json.dumps(compact_persistent, ensure_ascii=False)}\n"
+        f"Relevant available files (other repository paths are omitted):\n{files_text}\n\n"
+        f"Project instructions:\n{instructions}\n\n"
+        f"Test command: {json.dumps(snapshot.test_command)}\nGit status: {_compact_text(snapshot.git_status, 900)}\n"
+        "Ground the plan in the issue, available files, and instructions. Plan only pending requirements; absent paths are new files. "
+        "Use small file mutation steps, edit_file for localized changes, write_file for new/full replacement files. "
+        "Dependencies must refer to step IDs in this plan. Return only the object matching the provided JSON Schema."
+    )
+    if replanning:
+        user_prompt += "\n\nReplanning failure and remaining-subgoal delta:\n" + json.dumps(
+            _compact_replanning_context(replanning), ensure_ascii=False, sort_keys=True)
+    return [
+        {"role": "system", "content": "You create concise software change plans. The JSON Schema is authoritative. Do not claim steps are complete."},
+        {"role": "user", "content": user_prompt + "\n\nBudget available for this run: " + json.dumps(budget_context)},
+    ]
 
 
 class OllamaProvider:
@@ -229,6 +431,8 @@ class OllamaProvider:
         issue: IssueSpec, step: PlanStep, snapshot: RepositorySnapshot, state: TaskState,
     ) -> list[dict[str, str]]:
         """Build the provider-neutral action prompt shared by model adapters."""
+        if state.transient.get("context_mode", "baseline") == "compact":
+            return _compact_action_messages(issue, step, snapshot, state)
         system_prompt = (
             "You are a software engineering assistant. "
             "Respond only with one JSON object representing the next action. "
@@ -294,6 +498,8 @@ class OllamaProvider:
         budget: BudgetLedger,
     ) -> list[dict[str, str]]:
         """Build the provider-neutral planning prompt shared by model adapters."""
+        if state.transient.get("context_mode", "baseline") == "compact":
+            return _compact_plan_messages(issue, snapshot, state, budget)
         files_context = "\n".join(snapshot.files[:100])
         instructions = "\n\n".join(
             f"--- {path} ---\n{text[:8000]}"

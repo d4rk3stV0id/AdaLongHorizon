@@ -71,7 +71,10 @@ class Orchestrator:
             )
         else:
             self.provider = DeterministicProvider()
-        self.planner = Planner(self.provider if config.provider in _LLM_PROVIDERS else None)
+        self.planner = Planner(
+            self.provider if config.provider in _LLM_PROVIDERS else None,
+            context_mode=config.context_mode,
+        )
         self.verifier = Verifier()
         self.manager = MEAManager()
         self.last_run_trace: RunTrace | None = None
@@ -232,7 +235,10 @@ class Orchestrator:
             # --- EXECUTING ---
             if state.status != Lifecycle.EXECUTING:
                 state.transition(Lifecycle.EXECUTING)
-            executor = Executor(self.repository, self.provider, journal=journal, telemetry=telemetry, round_number=round_id)
+            executor = Executor(
+                self.repository, self.provider, journal=journal, telemetry=telemetry,
+                round_number=round_id, context_mode=self.config.context_mode,
+            )
             replanning = ReplanningController(self.config, self.verifier, state=state)
             while executor.eligible_step(state):
                 before_records = len(obs.execution_records)

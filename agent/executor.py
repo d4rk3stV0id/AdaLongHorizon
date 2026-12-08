@@ -79,12 +79,15 @@ class Action:
 
 class Executor:
     def __init__(self, repository: RepositoryAdapter, provider: LLMProvider, journal=None, telemetry=None,
-                 round_number: int | None = None):
+                 round_number: int | None = None, context_mode: str = "baseline"):
+        if context_mode not in {"baseline", "compact"}:
+            raise ValueError("context_mode must be 'baseline' or 'compact'")
         self.repository = repository
         self.provider = provider
         self.journal = journal
         self.telemetry = telemetry
         self.round_number = round_number
+        self.context_mode = context_mode
 
     def eligible_step(self, state: TaskState) -> PlanStep | None:
         """Return the next step whose dependencies are all completed."""
@@ -101,6 +104,7 @@ class Executor:
         self, state: TaskState, snapshot: RepositorySnapshot, observations: ObservationBundle,
     ) -> bool:
         """Execute the next eligible step.  Returns True if a step was executed."""
+        state.transient["context_mode"] = self.context_mode
         step = self.eligible_step(state)
         if step is None:
             return False
