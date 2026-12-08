@@ -30,6 +30,7 @@ from ..tools.repository import RepositoryAdapter
 
 
 DATASET_ID = "SWE-bench/SWE-bench_Verified"
+DEFAULT_SWEBENCH_VERIFIED_REVISION = "78f471bf655a3137b2e8a75af1501690ec009ec3"
 _REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _INSTANCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 _COMMIT_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -84,10 +85,12 @@ class SWEbenchTask:
 def load_swebench_task(
     instance_id: str,
     *,
-    revision: str | None = None,
+    revision: str | None = DEFAULT_SWEBENCH_VERIFIED_REVISION,
     dataset_loader: Callable[..., Iterable[dict[str, Any]]] | None = None,
 ) -> SWEbenchTask:
     """Load one Verified task through Hugging Face ``datasets`` (lazy optional dependency)."""
+    if not isinstance(revision, str) or not revision.strip():
+        raise ValueError("revision must be a non-empty dataset revision")
     if not isinstance(instance_id, str) or not instance_id.strip():
         raise SWEbenchIntegrationError("instance_id must be a non-empty string")
     use_default_loader = dataset_loader is None
@@ -100,9 +103,7 @@ def load_swebench_task(
             ) from exc
         dataset_loader = load_dataset
 
-    kwargs: dict[str, Any] = {"split": "test"}
-    if revision is not None:
-        kwargs["revision"] = revision
+    kwargs: dict[str, Any] = {"split": "test", "revision": revision.strip()}
     if use_default_loader and not any(os.getenv(name) for name in (
         "HF_HOME", "HF_DATASETS_CACHE", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE",
     )):
@@ -220,7 +221,7 @@ def run_swebench_task(
     task: SWEbenchTask | str,
     output_dir: str | Path | None = None,
     *,
-    revision: str | None = None,
+    revision: str | None = DEFAULT_SWEBENCH_VERIFIED_REVISION,
     config: AgentConfig | None = None,
     provider: Any | None = None,
     model_name_or_path: str | None = None,
@@ -235,11 +236,15 @@ def run_swebench_task(
     Execution errors are recorded and still produce an empty-patch prediction;
     workspace/setup failures are recorded and returned as failed run artifacts.
     """
+    if not isinstance(revision, str) or not revision.strip():
+        raise ValueError("revision must be a non-empty dataset revision")
     if isinstance(task, str):
         task = load_swebench_task(task, revision=revision)
     if not isinstance(task, SWEbenchTask):
         raise SWEbenchIntegrationError("task must be a SWEbenchTask or instance_id")
-    task = SWEbenchTask.from_dataset_row(asdict(task), dataset_revision=task.dataset_revision)
+    task = SWEbenchTask.from_dataset_row(
+        asdict(task), dataset_revision=task.dataset_revision or revision.strip(),
+    )
 
     if output_dir is None:
         runs_root = ensure_artifact_dir("benchmarks", "swebench", "runs")
@@ -254,6 +259,18 @@ def run_swebench_task(
                 )
         else:
             artifacts.mkdir(parents=True, exist_ok=False)
+        # A durable marker claims even an initially empty directory before writes.
+        # Keeping it after completion makes reuse explicit and preserves the claim
+        # if the process crashes; generated contents remain directly inspectable.
+        claim = artifacts / ".swebench-run.lock"
+        try:
+            fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise SWEbenchIntegrationError(
+                f"output directory is already claimed by another run: {artifacts}"
+            ) from exc
+        else:
+            os.close(fd)
     prediction_path = artifacts / "predictions.jsonl"
     patch_path = artifacts / "model.patch"
     manifest_path = artifacts / "run.json"
@@ -423,7 +440,7 @@ def _main() -> int:
         "--output", default=None,
         help="run output directory (defaults under .ada_artifacts)",
     )
-    run_parser.add_argument("--revision")
+    run_parser.add_argument("--revision", default=DEFAULT_SWEBENCH_VERIFIED_REVISION)
     run_parser.add_argument("--workspace-parent")
     run_parser.add_argument("--keep-workspace", action="store_true")
     eval_parser = subparsers.add_parser("evaluate", help="invoke the official SWE-bench harness")

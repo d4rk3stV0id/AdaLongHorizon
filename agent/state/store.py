@@ -103,12 +103,36 @@ class StateStore:
 
     def save_progress(self, state: PersistentTaskState) -> Path:
         path = self.root / f"{state.task_id}.progress.json"
-        path.write_text(json.dumps(state.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
-        return path
+        previous = self._progress_path(state.task_id, previous=True)
+        if path.exists():
+            try:
+                current = PersistentTaskState.from_dict(json.loads(path.read_text(encoding="utf-8")))
+                if current.task_id == state.task_id:
+                    self._atomic_json(previous, current.to_dict())
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                # An invalid primary must not replace a known-good previous snapshot.
+                pass
+        return self._atomic_json(path, state.to_dict())
 
     def load_progress(self, task_id: str) -> PersistentTaskState:
-        value = json.loads((self.root / f"{task_id}.progress.json").read_text(encoding="utf-8"))
-        return PersistentTaskState.from_dict(value)
+        failures: list[Exception] = []
+        for path in (self._progress_path(task_id), self._progress_path(task_id, previous=True)):
+            try:
+                progress = PersistentTaskState.from_dict(json.loads(path.read_text(encoding="utf-8")))
+                if progress.task_id != task_id:
+                    raise ValueError("persistent progress identity does not match task")
+                return progress
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                failures.append(exc)
+        if len(failures) == 2 and isinstance(failures[1], FileNotFoundError):
+            raise failures[0]
+        if len(failures) == 1:
+            raise failures[0]
+        raise ValueError("no valid persistent progress snapshot: " + "; ".join(str(exc) for exc in failures)) from failures[0]
+
+    def _progress_path(self, task_id: str, previous: bool = False) -> Path:
+        suffix = ".progress.prev.json" if previous else ".progress.json"
+        return self.root / f"{task_id}{suffix}"
 
     def _atomic_json(self, path: Path, value: dict) -> Path:
         """Write a same-directory snapshot; replacement never exposes a partial file."""

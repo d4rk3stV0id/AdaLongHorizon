@@ -46,6 +46,27 @@ def test_task_loader_uses_verified_split_and_exposes_only_agent_safe_fields():
     assert task.to_issue().issue_id == task.instance_id
 
 
+def test_task_loader_pins_default_revision_and_records_it():
+    calls = []
+
+    def loader(dataset, **kwargs):
+        calls.append((dataset, kwargs))
+        return [_row()]
+
+    task = swebench.load_swebench_task("sample__repo-123", dataset_loader=loader)
+
+    assert calls == [(swebench.DATASET_ID, {
+        "split": "test", "revision": swebench.DEFAULT_SWEBENCH_VERIFIED_REVISION,
+    })]
+    assert task.dataset_revision == swebench.DEFAULT_SWEBENCH_VERIFIED_REVISION
+
+
+@pytest.mark.parametrize("revision", [None, "", "   "])
+def test_task_loader_rejects_missing_or_empty_revision(revision):
+    with pytest.raises(ValueError, match="revision must be a non-empty"):
+        swebench.load_swebench_task("sample__repo-123", revision=revision, dataset_loader=lambda *a, **k: [_row()])
+
+
 @pytest.mark.parametrize("overrides", [
     {"repo": "../outside"},
     {"instance_id": "../escape"},
@@ -133,7 +154,8 @@ def test_run_task_uses_artifact_defaults_and_keeps_verdicts_separate(tmp_path, g
     monkeypatch.setattr(swebench, "_run_git", local_clone_git)
     task = swebench.SWEbenchTask(
         "sample__repo-123", "sample/repo", base_commit,
-        "Add a function to normalize whitespace in strings and tests.", "fixture-revision",
+        "Add a function to normalize whitespace in strings and tests.",
+        swebench.DEFAULT_SWEBENCH_VERIFIED_REVISION,
     )
     artifact_root = tmp_path.parent / "artifact-root"
     monkeypatch.setenv("ADA_ARTIFACTS_DIR", str(artifact_root))
@@ -156,7 +178,7 @@ def test_run_task_uses_artifact_defaults_and_keeps_verdicts_separate(tmp_path, g
     assert manifest["base_commit"] == base_commit
     assert ["fetch", "--quiet", "--depth", "1", "origin", base_commit] in git_calls
     assert ["checkout", "--quiet", "--detach", "FETCH_HEAD"] in git_calls
-    assert manifest["dataset_revision"] == "fixture-revision"
+    assert manifest["dataset_revision"] == swebench.DEFAULT_SWEBENCH_VERIFIED_REVISION
     assert manifest["internal_verification"]["verified"] is True
     assert manifest["official_verdict"] == {"status": "pending", "source": None}
     workspace_parent = artifact_root / "benchmarks" / "swebench" / "workspaces"
@@ -174,6 +196,29 @@ def test_run_task_uses_artifact_defaults_and_keeps_verdicts_separate(tmp_path, g
         swebench.run_swebench_task(
             task, output, config=config, provider=DeterministicProvider(),
         )
+
+
+def test_claimed_or_nonempty_output_is_rejected_without_overwriting(tmp_path):
+    task = swebench.SWEbenchTask("sample__repo-123", "sample/repo", "a" * 40, "Issue")
+    output = tmp_path / "claimed"
+    output.mkdir()
+    protected = {
+        "predictions.jsonl": "prediction sentinel",
+        "model.patch": "patch sentinel",
+        "run.json": "manifest sentinel",
+    }
+    for name, content in protected.items():
+        (output / name).write_text(content, encoding="utf-8")
+    with pytest.raises(swebench.SWEbenchIntegrationError, match="already exists and is not empty"):
+        swebench.run_swebench_task(task, output)
+    assert {name: (output / name).read_text(encoding="utf-8") for name in protected} == protected
+
+    claimed = tmp_path / "already-claimed"
+    claimed.mkdir()
+    (claimed / ".swebench-run.lock").touch()
+    with pytest.raises(swebench.SWEbenchIntegrationError, match="already exists and is not empty|already claimed"):
+        swebench.run_swebench_task(task, claimed)
+    assert list(claimed.iterdir()) == [claimed / ".swebench-run.lock"]
 
 
 def test_run_task_records_setup_failure_and_cleans_workspace(tmp_path, monkeypatch):
