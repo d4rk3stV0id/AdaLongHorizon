@@ -81,8 +81,8 @@ class Planner:
     """Use an injected provider when present; otherwise preserve the deterministic baseline."""
 
     def __init__(self, provider: LLMProvider | None = None, *, context_mode: str = "baseline"):
-        if context_mode not in {"baseline", "compact"}:
-            raise ValueError("context_mode must be 'baseline' or 'compact'")
+        if context_mode not in {"baseline", "compact", "adaptive"}:
+            raise ValueError("context_mode must be 'baseline', 'compact', or 'adaptive'")
         self.provider = provider
         self.context_mode = context_mode
 
@@ -96,6 +96,21 @@ class Planner:
         contract: BoundedExecutionContract | None = None,
     ) -> Plan:
         state.transient["context_mode"] = self.context_mode
+        if state.plan is not None:
+            state.transient["active_target_files"] = sorted({
+                path for step in state.plan.steps for path in step.expected_files
+            })
+        if self.context_mode == "adaptive":
+            from .context import resolve_adaptive_context_tier
+            tier, reason = resolve_adaptive_context_tier(
+                state.budget.actual_tokens + state.budget.estimated_tokens,
+                state.budget.max_token_estimate,
+                int(state.transient.get("round_index", 1)),
+                int(state.transient.get("replan_count", 0)),
+                bool(state.transient.get("last_verification_failed", False)),
+            )
+            state.transient.update(adaptive_tier=tier, adaptive_reason=reason)
+            state.transient.setdefault("adaptive_tiers_used", []).append(tier)
         if contract is not None:
             state.transient["persistent_context"] = contract.planner_context()
         elif persistent_state is not None:
@@ -232,9 +247,10 @@ class Planner:
             raise
 
         usage: dict[str, Any] = {
-            "purpose": "planning", "success": True,
+            "purpose": "planning", "role": "planner", "stage": "planning", "success": True,
             "provider": getattr(response, "provider", type(self.provider).__name__),
             "model": getattr(response, "model", ""),
+            "thinking": getattr(self.provider, "thinking_level", getattr(self.provider, "think", None)),
         }
         if isinstance(response, LLMResponse):
             usage["latency_ms"] = response.duration_ms

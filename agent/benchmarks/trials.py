@@ -46,7 +46,15 @@ class ExperimentSpec:
     repeats: int = 1
     thinking: bool | str | None = None
     allow_dirty_repo: bool = False
-    context_mode: Literal["baseline", "compact"] = "baseline"
+    context_mode: Literal["baseline", "compact", "adaptive"] = "baseline"
+    planner_llm_model: str | None = None
+    executor_llm_model: str | None = None
+    planner_thinking: str | None = None
+    executor_thinking: str | None = None
+    temperature: float | None = None
+    planner_temperature: float | None = None
+    executor_temperature: float | None = None
+    ollama_num_ctx: int | None = None
 
     def __post_init__(self) -> None:
         for key in ("experiment_id", "treatment", "dataset", "dataset_revision", "llm_model"):
@@ -73,8 +81,8 @@ class ExperimentSpec:
             raise ValueError("budgets must be positive (max_replans may be zero)")
         if not isinstance(self.allow_dirty_repo, bool):
             raise ValueError("allow_dirty_repo must be a boolean")
-        if self.context_mode not in {"baseline", "compact"}:
-            raise ValueError("context_mode must be 'baseline' or 'compact'")
+        if self.context_mode not in {"baseline", "compact", "adaptive"}:
+            raise ValueError("context_mode must be 'baseline', 'compact', or 'adaptive'")
         if self.thinking is not None and not isinstance(self.thinking, (bool, str)):
             raise ValueError("thinking must be a boolean, string, or null")
         if isinstance(self.thinking, str) and not self.thinking.strip():
@@ -170,6 +178,14 @@ def run_experiment_batch(
         max_rounds=spec.max_rounds,
         max_replans=spec.max_replans,
         context_mode=spec.context_mode,
+        planner_llm_model=spec.planner_llm_model if spec.planner_llm_model is not None else base_config.planner_llm_model,
+        executor_llm_model=spec.executor_llm_model if spec.executor_llm_model is not None else base_config.executor_llm_model,
+        planner_thinking=spec.planner_thinking if spec.planner_thinking is not None else base_config.planner_thinking,
+        executor_thinking=spec.executor_thinking if spec.executor_thinking is not None else base_config.executor_thinking,
+        temperature=spec.temperature if spec.temperature is not None else base_config.temperature,
+        planner_temperature=spec.planner_temperature if spec.planner_temperature is not None else base_config.planner_temperature,
+        executor_temperature=spec.executor_temperature if spec.executor_temperature is not None else base_config.executor_temperature,
+        ollama_num_ctx=spec.ollama_num_ctx if spec.ollama_num_ctx is not None else base_config.ollama_num_ctx,
     )
     if spec.thinking is not None:
         if spec.provider == "ollama":
@@ -216,6 +232,16 @@ def run_experiment_batch(
                     max_replans=spec.max_replans,
                     context_mode=spec.context_mode,
                     thinking=spec.thinking,
+                    **{key: value for key, value in {
+                        "planner_llm_model": spec.planner_llm_model,
+                        "executor_llm_model": spec.executor_llm_model,
+                        "planner_thinking": spec.planner_thinking,
+                        "executor_thinking": spec.executor_thinking,
+                        "temperature": spec.temperature,
+                        "planner_temperature": spec.planner_temperature,
+                        "executor_temperature": spec.executor_temperature,
+                        "ollama_num_ctx": spec.ollama_num_ctx,
+                    }.items() if value is not None},
                 )
                 entry["run_status"] = getattr(result, "run_status", "completed")
                 if prediction_path.is_file():

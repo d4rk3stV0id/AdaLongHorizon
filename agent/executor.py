@@ -82,8 +82,8 @@ class Action:
 class Executor:
     def __init__(self, repository: RepositoryAdapter, provider: LLMProvider, journal=None, telemetry=None,
                  round_number: int | None = None, context_mode: str = "baseline"):
-        if context_mode not in {"baseline", "compact"}:
-            raise ValueError("context_mode must be 'baseline' or 'compact'")
+        if context_mode not in {"baseline", "compact", "adaptive"}:
+            raise ValueError("context_mode must be 'baseline', 'compact', or 'adaptive'")
         self.repository = repository
         self.provider = provider
         self.journal = journal
@@ -107,6 +107,18 @@ class Executor:
     ) -> bool:
         """Execute the next eligible step.  Returns True if a step was executed."""
         state.transient["context_mode"] = self.context_mode
+        if self.context_mode == "adaptive":
+            from .context import resolve_adaptive_context_tier
+            tier, reason = resolve_adaptive_context_tier(
+                state.budget.actual_tokens + state.budget.estimated_tokens,
+                state.budget.max_token_estimate,
+                int(state.transient.get("round_index", 1)),
+                int(state.transient.get("replan_count", 0)),
+                bool(state.transient.get("last_verification_failed", False)),
+            )
+            state.transient.update(adaptive_tier=tier, adaptive_reason=reason)
+            state.transient.setdefault("adaptive_tiers_used", []).append(tier)
+            self._last_adaptive_tier, self._last_adaptive_reason = tier, reason
         step = self.eligible_step(state)
         if step is None:
             return False
@@ -346,6 +358,15 @@ class Executor:
 
     def _emit(self, event_type: str, payload: dict) -> None:
         if self.telemetry is not None:
+            if event_type == "llm_invocation_completed":
+                payload["role"] = "executor"
+                payload["stage"] = "execution"
+                payload["model"] = getattr(self.provider, "model", payload.get("model"))
+                payload["thinking"] = getattr(self.provider, "thinking_level", getattr(self.provider, "think", None))
+                payload["context_mode"] = self.context_mode
+            if self.context_mode == "adaptive":
+                payload["adaptive_tier"] = getattr(self, "_last_adaptive_tier", None)
+                payload["adaptive_reason"] = getattr(self, "_last_adaptive_reason", None)
             self.telemetry.emit(event_type, payload, round_number=self.round_number)
 
     @staticmethod

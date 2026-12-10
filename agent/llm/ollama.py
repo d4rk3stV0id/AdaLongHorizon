@@ -17,6 +17,7 @@ from .base import LLMResponse
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _PATH_HINT = re.compile(r"(?<![\w.-])(?:[\w.-]+[\\/])+[\w.-]+(?:\.py|\.toml|\.yml|\.yaml|\.json|\.md)?")
 _STATIC_DOCS = {"readme.md", "contributing.md", "code_of_conduct.md", "license", "license.md"}
+_UNSET = object()
 ACTION_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {"type": {"type": "string", "enum": ["write_file", "edit_file", "finish"]}},
@@ -141,18 +142,20 @@ def _compact_persistent_context(persistent: Any, issue: IssueSpec) -> dict[str, 
     }
 
 
-def _compact_replanning_context(context: Any) -> dict[str, Any]:
+def _compact_replanning_context(context: Any, tier: int = 0) -> dict[str, Any]:
     if not isinstance(context, dict):
         return {}
     contract = context.get("contract") if isinstance(context.get("contract"), dict) else {}
     subgoals = []
-    for item in context.get("remaining_subgoals", [])[:8] if isinstance(context.get("remaining_subgoals"), list) else []:
+    subgoal_limit = 1 if tier >= 2 else 3 if tier == 1 else 8
+    for item in context.get("remaining_subgoals", [])[:subgoal_limit] if isinstance(context.get("remaining_subgoals"), list) else []:
         if isinstance(item, dict):
             subgoals.append({key: _compact_text(item.get(key), 400) if key in {"objective", "description"}
                              else item.get(key) for key in ("step_id", "objective", "description", "expected_files", "action_type")
                              if item.get(key) is not None})
     outcomes = []
-    for item in context.get("recent_outcomes", [])[-3:] if isinstance(context.get("recent_outcomes"), list) else []:
+    outcome_limit = 1 if tier >= 2 else 2 if tier == 1 else 3
+    for item in context.get("recent_outcomes", [])[-outcome_limit:] if isinstance(context.get("recent_outcomes"), list) else []:
         if isinstance(item, dict):
             outcomes.append({key: (_compact_text(item.get(key), 400) if key == "detail" else item.get(key))
                              for key in ("step_id", "kind", "reason", "detail") if item.get(key) is not None})
@@ -162,7 +165,7 @@ def _compact_replanning_context(context: Any) -> dict[str, Any]:
     elif constraints is not None:
         constraints = [_compact_text(constraints, 250)]
     return {
-        "selected_requirement_ids": context.get("selected_requirement_ids", [])[:12],
+        "selected_requirement_ids": context.get("selected_requirement_ids", [])[:(2 if tier >= 2 else 6 if tier == 1 else 12)],
         "objective": _compact_text(context.get("objective"), 500),
         "remaining_subgoals": subgoals,
         "recent_outcomes": outcomes,
@@ -187,14 +190,18 @@ def _compact_action_messages(
     )
     hints = _path_hints(issue.title, issue.description, step.objective, step.expected_files,
                         snapshot.git_status, state.transient.get("replanning_context"))
-    files = _relevant_paths(snapshot.files, hints, 20, omit_docs=True)
+    tier = int(state.transient.get("adaptive_tier", 0)) if state.transient.get("context_mode") == "adaptive" else 0
+    if tier:
+        hints.update(path.lower().replace("\\", "/") for path in step.expected_files)
+        hints.update(_path_hints(state.transient.get("last_verification_failure")))
+    files = _relevant_paths(snapshot.files, hints, (20, 10, 6)[min(tier, 2)], omit_docs=True)
     instruction_items = [(path, text) for path, text in snapshot.instructions.items()
                          if path.replace("\\", "/").rsplit("/", 1)[-1].lower() not in {"readme.md", "contributing.md"}]
     instruction_items.sort(key=lambda pair: (0 if pair[0].replace("\\", "/").lower().endswith("agents.md") else 1,
                                               pair[0].lower()))
     instructions = "\n\n".join(f"--- {path} ---\n{_compact_text(text, 700)}"
                                 for path, text in instruction_items[:3])[:1800] or "None"
-    issue_description = _compact_text(issue.description, 3500)
+    issue_description = _compact_text(issue.description, 1000 if tier == 2 else 2500 if tier == 1 else 3500)
     criteria = _compact_requirements(issue)
     target_contents = json.dumps(snapshot.target_file_contents, ensure_ascii=False) if snapshot.target_file_contents else "None"
     files_text = "\n".join(files) if files else "None"
@@ -219,14 +226,18 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
     persistent = state.transient.get("persistent_context")
     hints = _path_hints(issue.title, issue.description, issue.acceptance_criteria,
                         snapshot.git_status, replanning, persistent)
-    files = _relevant_paths(snapshot.files, hints, 35, omit_docs=True)
+    tier = int(state.transient.get("adaptive_tier", 0)) if state.transient.get("context_mode") == "adaptive" else 0
+    if tier:
+        hints.update(_path_hints(replanning, state.transient.get("last_verification_failure")))
+        hints.update(path.lower().replace("\\", "/") for path in state.transient.get("active_target_files", []))
+    files = _relevant_paths(snapshot.files, hints, (35, 15, 8)[min(tier, 2)], omit_docs=True)
     instructions_items = [(path, text) for path, text in snapshot.instructions.items()
                           if path.replace("\\", "/").rsplit("/", 1)[-1].lower() not in {"readme.md", "contributing.md"}]
     instructions_items.sort(key=lambda pair: (0 if pair[0].replace("\\", "/").lower().endswith("agents.md") else 1,
                                                pair[0].lower()))
     instructions = "\n\n".join(f"--- {path} ---\n{_compact_text(text, 600)}"
                                 for path, text in instructions_items[:3])[:1800] or "None"
-    description = _compact_text(issue.description, 600 if replanning else 4500)
+    description = _compact_text(issue.description, 350 if tier == 2 else 900 if tier == 1 else 600 if replanning else 4500)
     criteria = _compact_requirements(issue)
     compact_persistent = _compact_persistent_context(persistent, issue)
     budget_context = {
@@ -249,7 +260,7 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
     )
     if replanning:
         user_prompt += "\n\nReplanning failure and remaining-subgoal delta:\n" + json.dumps(
-            _compact_replanning_context(replanning), ensure_ascii=False, sort_keys=True)
+            _compact_replanning_context(replanning, tier), ensure_ascii=False, sort_keys=True)
     return [
         {"role": "system", "content": "You create concise software change plans. The JSON Schema is authoritative. Do not claim steps are complete."},
         {"role": "user", "content": user_prompt + "\n\nBudget available for this run: " + json.dumps(budget_context)},
@@ -268,14 +279,19 @@ class OllamaProvider:
         host: str = "http://localhost:11434",
         model: str = "qwen3:8b",
         timeout: float = 120.0,
-        think: bool = False,
+        think: bool | str | None | object = _UNSET,
         num_gpu: int = 999,
+        temperature: float | None = None,
+        num_ctx: int | None = None,
+        thinking: bool | str | None | object = _UNSET,
     ):
         self.host = host.rstrip("/")
         self.model = model
         self.timeout = timeout
-        self.think = think
+        self.think = (False if think is _UNSET else think) if thinking is _UNSET else thinking
         self.num_gpu = num_gpu
+        self.temperature = temperature
+        self.num_ctx = num_ctx
         self._thinking_supported: bool | None = None
         self._thinking_capability_checked = False
 
@@ -313,20 +329,33 @@ class OllamaProvider:
         options: dict[str, Any] | None = None,
     ) -> LLMResponse:
         """Send a chat request to Ollama and parse structured JSON output and telemetry."""
-        thinking_supported = self._check_thinking_capability() if self.think else False
-        effective_thinking = self.think and thinking_supported is not False
+        think_value = self._think_value(self.think)
+        thinking_supported = self._check_thinking_capability() if think_value is True else (
+            False if think_value in (None, False) else None
+        )
+        effective_thinking = bool(think_value) and thinking_supported is not False
+        think_payload = think_value if effective_thinking else False
         url = f"{self.host}/api/chat"
         request_options = {"temperature": 0.0, "num_gpu": self.num_gpu}
+        if self.temperature is not None:
+            request_options["temperature"] = self.temperature
+        if self.num_ctx is not None:
+            request_options["num_ctx"] = self.num_ctx
         if options:
             request_options.update(options)
+        if self.temperature is not None:
+            request_options["temperature"] = self.temperature
+        if self.num_ctx is not None:
+            request_options["num_ctx"] = self.num_ctx
         payload = {
             "model": self.model,
             "messages": messages,
             "format": format,
             "stream": False,
-            "think": effective_thinking,
             "options": request_options,
         }
+        if think_value is not None:
+            payload["think"] = think_payload
 
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -385,6 +414,21 @@ class OllamaProvider:
             parsed.reasoning_config = "enabled_capability_unknown"
         return parsed
 
+    @staticmethod
+    def _think_value(value: bool | str | None) -> bool | str | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        lowered = value.strip().lower()
+        if lowered in {"none", "off", "false"}:
+            return False
+        if lowered in {"on", "true"}:
+            return True
+        if lowered in {"low", "medium", "high"}:
+            return lowered
+        raise ValueError("Ollama thinking must be a boolean value or one of: low, medium, high")
+
     def _parse_chat_response(self, raw: dict[str, Any]) -> LLMResponse:
         """Extract structured JSON and token metadata from raw Ollama response."""
         if not isinstance(raw, dict):
@@ -395,7 +439,7 @@ class OllamaProvider:
         message = raw.get("message")
         if not isinstance(message, dict):
             raise LLMResponseError("Ollama response is missing a valid message object")
-        content = message.get("content", "")
+        content = message.get("content", raw.get("response", ""))
         if not isinstance(content, str):
             raise LLMResponseError("Ollama message content must be a string")
         content = content.strip()
@@ -472,7 +516,7 @@ class OllamaProvider:
         issue: IssueSpec, step: PlanStep, snapshot: RepositorySnapshot, state: TaskState,
     ) -> list[dict[str, str]]:
         """Build the provider-neutral action prompt shared by model adapters."""
-        if state.transient.get("context_mode", "baseline") == "compact":
+        if state.transient.get("context_mode", "baseline") in {"compact", "adaptive"}:
             return _compact_action_messages(issue, step, snapshot, state)
         system_prompt = (
             "You are a software engineering assistant. "
@@ -539,7 +583,7 @@ class OllamaProvider:
         budget: BudgetLedger,
     ) -> list[dict[str, str]]:
         """Build the provider-neutral planning prompt shared by model adapters."""
-        if state.transient.get("context_mode", "baseline") == "compact":
+        if state.transient.get("context_mode", "baseline") in {"compact", "adaptive"}:
             return _compact_plan_messages(issue, snapshot, state, budget)
         files_context = "\n".join(snapshot.files[:100])
         instructions = "\n\n".join(

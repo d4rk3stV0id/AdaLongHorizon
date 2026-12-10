@@ -25,6 +25,7 @@ class GeminiProvider:
         *,
         api_key: str | None = None,
         thinking_level: str = "medium",
+        temperature: float | None = None,
         timeout: float = 120.0,
         client: Any | None = None,
         max_retries: int = 2,
@@ -48,6 +49,7 @@ class GeminiProvider:
             raise ValueError("Gemini retry_max_delay must be positive")
         self.model = model.strip()
         self.thinking_level = thinking_level
+        self.temperature = temperature
         self.timeout = timeout
         self.max_retries = max_retries
         self.sleep = sleep or time_sleep
@@ -133,13 +135,15 @@ class GeminiProvider:
         # Gemini 3.6+ rejects/does not support custom sampling controls; leave
         # its model defaults intact. Retain historical deterministic settings
         # for earlier model generations.
-        if not self._uses_gemini_3_sampling_defaults():
+        if self.temperature is not None:
+            config["temperature"] = self.temperature
+        elif not self._uses_gemini_3_sampling_defaults():
             config["temperature"] = 0.0
         if system_parts:
             config["system_instruction"] = "\n\n".join(system_parts)
         if isinstance(format, dict):
             config["response_schema"] = self._gemini_response_schema(format)
-        if (options and isinstance(options.get("temperature"), (int, float))
+        if (self.temperature is None and options and isinstance(options.get("temperature"), (int, float))
                 and not self._uses_gemini_3_sampling_defaults()):
             config["temperature"] = options["temperature"]
 

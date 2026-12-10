@@ -223,7 +223,7 @@ def _safe_config_record(config: AgentConfig) -> dict[str, Any]:
 
 def _filesystem_safe_model_name(value: str) -> str:
     """Keep harness model labels safe as Windows and WSL2 directory names."""
-    return value.translate(str.maketrans({":": "__", "/": "__", "\\": "__"}))
+    return value.translate(str.maketrans({char: "__" for char in ':/\\*?<>|'}))
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
@@ -245,6 +245,14 @@ def run_swebench_task(
     max_replans: int | None = None,
     context_mode: str | None = None,
     thinking: bool | str | None = None,
+    planner_llm_model: str | None = None,
+    executor_llm_model: str | None = None,
+    planner_thinking: str | None = None,
+    executor_thinking: str | None = None,
+    temperature: float | None = None,
+    planner_temperature: float | None = None,
+    executor_temperature: float | None = None,
+    ollama_num_ctx: int | None = None,
     dataset: str = DATASET_ID,
     provider: Any | None = None,
     model_name_or_path: str | None = None,
@@ -312,9 +320,15 @@ def run_swebench_task(
     if max_replans is not None:
         config_updates["max_replans"] = max_replans
     if context_mode is not None:
-        if context_mode not in {"baseline", "compact"}:
-            raise ValueError("context_mode must be 'baseline' or 'compact'")
+        if context_mode not in {"baseline", "compact", "adaptive"}:
+            raise ValueError("context_mode must be 'baseline', 'compact', or 'adaptive'")
         config_updates["context_mode"] = context_mode
+    for key, value in (("planner_llm_model", planner_llm_model), ("executor_llm_model", executor_llm_model),
+                       ("planner_thinking", planner_thinking), ("executor_thinking", executor_thinking),
+                       ("temperature", temperature), ("planner_temperature", planner_temperature),
+                       ("executor_temperature", executor_temperature), ("ollama_num_ctx", ollama_num_ctx)):
+        if value is not None:
+            config_updates[key] = value
     effective_provider = config_updates.get("provider", base_config.provider)
     if thinking is not None:
         if effective_provider == "ollama":
@@ -336,10 +350,14 @@ def run_swebench_task(
         workspace="<isolated-task-workspace>",
         state_dir=str(task_state_root),
     )
-    chosen_model = model_name_or_path or (
-        f"{task_config.provider}:{task_config.llm_model}"
+    planner_model = task_config.planner_llm_model or task_config.llm_model
+    executor_model = task_config.executor_llm_model or task_config.llm_model
+    default_model_name = (f"{task_config.provider}:{task_config.llm_model}"
         if task_config.provider != "deterministic" else "deterministic"
     )
+    if planner_model != executor_model:
+        default_model_name = f"plan__{planner_model}__exec__{executor_model}"
+    chosen_model = model_name_or_path or default_model_name
     chosen_model = _filesystem_safe_model_name(chosen_model)
     git_commit, git_dirty = git_provenance()
     manifest: dict[str, Any] = {
@@ -503,6 +521,14 @@ def _main() -> int:
     run_parser.add_argument("--revision", default=DEFAULT_SWEBENCH_VERIFIED_REVISION)
     run_parser.add_argument("--workspace-parent")
     run_parser.add_argument("--keep-workspace", action="store_true")
+    run_parser.add_argument("--planner-llm-model")
+    run_parser.add_argument("--executor-llm-model")
+    run_parser.add_argument("--planner-thinking")
+    run_parser.add_argument("--executor-thinking")
+    run_parser.add_argument("--temperature", type=float)
+    run_parser.add_argument("--planner-temperature", type=float)
+    run_parser.add_argument("--executor-temperature", type=float)
+    run_parser.add_argument("--ollama-num-ctx", type=int)
     eval_parser = subparsers.add_parser("evaluate", help="invoke the official SWE-bench harness")
     eval_parser.add_argument("--predictions", required=True)
     eval_parser.add_argument("--run-id", required=True)
@@ -520,6 +546,14 @@ def _main() -> int:
             args.instance, args.output, revision=args.revision,
             config=config, workspace_parent=args.workspace_parent,
             keep_workspace=args.keep_workspace,
+            planner_llm_model=args.planner_llm_model,
+            executor_llm_model=args.executor_llm_model,
+            planner_thinking=args.planner_thinking,
+            executor_thinking=args.executor_thinking,
+            temperature=args.temperature,
+            planner_temperature=args.planner_temperature,
+            executor_temperature=args.executor_temperature,
+            ollama_num_ctx=args.ollama_num_ctx,
         )
         print(json.dumps(asdict(result), default=str, indent=2))
     elif args.command == "evaluate":

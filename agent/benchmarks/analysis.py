@@ -23,6 +23,7 @@ _TRIAL_FIELDS = [
     "regression_count", "token_provenance", "provider_input_tokens", "provider_output_tokens",
     "provider_total_tokens", "estimated_tokens", "llm_calls", "tool_actions", "rounds",
     "replan_count", "recovery_attempts", "duration_ms", "integrity_warnings",
+    "stage_tokens",
 ]
 
 
@@ -91,6 +92,66 @@ def _telemetry_summary(trial_dir: Path, expected_task_id: Any) -> tuple[dict[str
     if not loaded:
         return None, "telemetry summary files were unreadable"
     return None, "multiple telemetry summaries could not be matched to the run task id"
+
+
+def _stage_token_attribution(trial_dir: Path) -> dict[str, Any]:
+    """Aggregate token usage from invocation events, tolerating legacy M7 records."""
+    stages = {name: [] for name in ("planning", "replanning", "execution", "other")}
+    roles = {name: [] for name in ("planner", "executor")}
+    paths = sorted((trial_dir / "agent-state").glob("**/events.jsonl"))
+    for path in paths:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict) or event.get("event_type") != "llm_invocation_completed":
+                continue
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else event
+            usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else payload
+            stage = payload.get("stage") or payload.get("phase")
+            role = payload.get("role")
+            stage = stage if isinstance(stage, str) else None
+            role = role if isinstance(role, str) else None
+            if stage not in stages:
+                if stage == "planning":
+                    pass
+                elif stage == "replanning":
+                    pass
+                elif role in {"planning", "planner"} or usage.get("purpose") == "planning":
+                    stage = "replanning" if payload.get("phase") == "replanning" else "planning"
+                elif role in {"action", "executor"} or usage.get("purpose") == "action":
+                    stage = "execution"
+                else:
+                    stage = "other"
+            input_tokens = _first_int(usage.get("input_tokens"), payload.get("input_tokens"))
+            output_tokens = _first_int(usage.get("output_tokens"), payload.get("output_tokens"))
+            total = _first_int(usage.get("total_tokens"), payload.get("total_tokens"))
+            if total is None and (input_tokens is not None or output_tokens is not None):
+                total = (input_tokens or 0) + (output_tokens or 0)
+            if total is None:
+                total = _first_int(usage.get("estimated_tokens"), payload.get("estimated_tokens"))
+            if total is None:
+                continue
+            record = {"total_tokens": total, "input_tokens": input_tokens, "output_tokens": output_tokens}
+            stages[stage].append(record)
+            normalized_role = {"planning": "planner", "action": "executor"}.get(role, role)
+            if normalized_role in roles:
+                roles[normalized_role].append(record)
+    def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
+        total_values = [row["total_tokens"] for row in records]
+        input_values = [row["input_tokens"] for row in records if row["input_tokens"] is not None]
+        output_values = [row["output_tokens"] for row in records if row["output_tokens"] is not None]
+        return {"calls": len(records), "total_tokens": sum(total_values),
+                "mean_tokens": _mean(total_values),
+                "input_tokens": sum(input_values) if input_values else None,
+                "output_tokens": sum(output_values) if output_values else None}
+    return {"stages": {key: aggregate(value) for key, value in stages.items()},
+            "roles": {key: aggregate(value) for key, value in roles.items()}}
 
 
 def _official_record(report: dict[str, Any] | None, instance_id: Any) -> dict[str, Any] | None:
@@ -216,6 +277,7 @@ def _trial_record(
     telemetry_meta = telemetry.get("telemetry") if isinstance(telemetry, dict) and isinstance(telemetry.get("telemetry"), dict) else {}
     telemetry_usage = telemetry.get("resource_usage") if isinstance(telemetry, dict) and isinstance(telemetry.get("resource_usage"), dict) else {}
     activity = telemetry.get("activity") if isinstance(telemetry, dict) and isinstance(telemetry.get("activity"), dict) else {}
+    stage_tokens = _stage_token_attribution(trial_dir)
     if telemetry is not None:
         if telemetry_meta.get("complete") is False:
             warnings.append("telemetry_incomplete")
@@ -304,6 +366,7 @@ def _trial_record(
         "recovery_attempts": _first_int(activity.get("recovery_attempts")),
         "duration_ms": _first_number(telemetry.get("duration_ms") if telemetry else None,
                                       telemetry.get("active_execution_duration_ms") if telemetry else None),
+        "stage_tokens": stage_tokens,
         "integrity_warnings": sorted(set(warnings)),
     }
 
@@ -378,6 +441,20 @@ def _treatment_summary(result: dict[str, Any]) -> dict[str, Any]:
     for row in records:
         category = row.get("failure_category", "unknown")
         categories[category] = categories.get(category, 0) + 1
+    stage_aggregates: dict[str, Any] = {}
+    role_aggregates: dict[str, Any] = {}
+    for section, output in (("stages", stage_aggregates), ("roles", role_aggregates)):
+        names = ("planning", "replanning", "execution", "other") if section == "stages" else ("planner", "executor")
+        for name in names:
+            values = [row.get("stage_tokens", {}).get(section, {}).get(name, {}) for row in records]
+            calls = sum(value.get("calls", 0) for value in values)
+            total = sum(value.get("total_tokens", 0) for value in values)
+            input_values = [value.get("input_tokens") for value in values if isinstance(value.get("input_tokens"), int)]
+            output_values = [value.get("output_tokens") for value in values if isinstance(value.get("output_tokens"), int)]
+            output[name] = {"calls": calls, "total_tokens": total,
+                            "mean_tokens": round(total / calls, 6) if calls else None,
+                            "input_tokens": sum(input_values) if input_values else None,
+                            "output_tokens": sum(output_values) if output_values else None}
     return {
         "experiment_id": result.get("experiment", {}).get("experiment_id"),
         "treatment": result.get("experiment", {}).get("treatment"),
@@ -393,6 +470,7 @@ def _treatment_summary(result: dict[str, Any]) -> dict[str, Any]:
         "median_runtime_ms": _median(runtimes),
         "total_regressions": sum(row.get("regression_count") or 0 for row in records),
         "failure_category_counts": dict(sorted(categories.items())),
+        "stage_tokens": {"stages": stage_aggregates, "roles": role_aggregates},
     }
 
 
@@ -517,6 +595,17 @@ def _comparison_markdown(comparison: dict[str, Any]) -> str:
     for row in (base, opt):
         rate = "n/a" if row["resolution_rate"] is None else f"{row['resolution_rate']:.1%}"
         lines.append(f"| {row.get('treatment') or 'unknown'} | {row['n_total']} | {row['n_graded']} | {row['n_resolved']} | {rate} | {row['mean_provider_total_tokens'] if row['mean_provider_total_tokens'] is not None else 'n/a'} | {row['mean_runtime_ms'] if row['mean_runtime_ms'] is not None else 'n/a'} | {row['total_regressions']} |")
+    lines.extend([
+        "", "## Stage token attribution", "",
+        "| Treatment | Stage | Calls | Total tokens | Mean tokens | Input tokens | Output tokens |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ])
+    for treatment, row in (("baseline", base), ("optimized", opt)):
+        for stage, stats in row.get("stage_tokens", {}).get("stages", {}).items():
+            lines.append(f"| {treatment} | {stage} | {stats['calls']} | {stats['total_tokens']} | "
+                         f"{stats['mean_tokens'] if stats['mean_tokens'] is not None else 'n/a'} | "
+                         f"{stats['input_tokens'] if stats['input_tokens'] is not None else 'n/a'} | "
+                         f"{stats['output_tokens'] if stats['output_tokens'] is not None else 'n/a'} |")
     lines.extend([
         "", "## Paired outcomes", "",
         f"Matched pairs: **{paired['n_matched']}**; both resolved: **{paired['both_resolved']}**; baseline only: **{paired['baseline_only']}**; optimized only: **{paired['optimized_only']}**; neither: **{paired['neither_resolved']}**.",

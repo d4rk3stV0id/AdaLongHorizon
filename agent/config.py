@@ -16,8 +16,8 @@ def load_config(workspace: str | Path = ".") -> AgentConfig:
     if think_value not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
         raise ValueError("ADA_OLLAMA_THINK must be a boolean value")
     context_mode = os.getenv("ADA_CONTEXT_MODE", "baseline").strip().lower()
-    if context_mode not in {"baseline", "compact"}:
-        raise ValueError("ADA_CONTEXT_MODE must be 'baseline' or 'compact'")
+    if context_mode not in {"baseline", "compact", "adaptive"}:
+        raise ValueError("ADA_CONTEXT_MODE must be 'baseline', 'compact', or 'adaptive'")
     return AgentConfig(workspace=str(Path(workspace).resolve()),
                        state_dir=os.getenv("ADA_AGENT_STATE_DIR") or default_state_dir(),
                        command_timeout_seconds=float(os.getenv("ADA_AGENT_COMMAND_TIMEOUT", "30")),

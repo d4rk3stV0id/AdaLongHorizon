@@ -46,6 +46,21 @@ def _provider_metadata(config: AgentConfig) -> dict[str, object]:
     return metadata
 
 
+def _effective_role_config(config: AgentConfig, role: str) -> tuple[str, str | bool, float | None]:
+    model = getattr(config, f"{role}_llm_model") or config.llm_model
+    if config.provider == "ollama":
+        thinking = getattr(config, f"{role}_thinking")
+        thinking = config.ollama_think if thinking is None else thinking
+    elif config.provider == "gemini":
+        thinking = getattr(config, f"{role}_thinking") or config.gemini_thinking_level
+    else:
+        thinking = ""
+    temperature = getattr(config, f"{role}_temperature")
+    if temperature is None:
+        temperature = config.temperature
+    return model, thinking, temperature
+
+
 class Orchestrator:
     def __init__(self, config: AgentConfig, provider=None):
         self.config = config
@@ -55,26 +70,50 @@ class Orchestrator:
         state_dir = Path(config.workspace) / config.state_dir
         self.store = StateStore(state_dir)
         self.events = EventLogger(state_dir / "events.jsonl")
+        planner_model, planner_thinking, planner_temperature = _effective_role_config(config, "planner")
+        executor_model, executor_thinking, executor_temperature = _effective_role_config(config, "executor")
+        split = (planner_model, planner_thinking, planner_temperature) != (executor_model, executor_thinking, executor_temperature)
+        def make_client(model: str, thinking: str | bool, temperature: float | None):
+            if config.provider == "ollama":
+                from .llm.ollama import OllamaProvider
+                kwargs = {"host": config.ollama_host, "model": model, "think": thinking,
+                          "num_gpu": config.ollama_num_gpu}
+                if temperature is not None:
+                    kwargs["temperature"] = temperature
+                if config.ollama_num_ctx is not None:
+                    kwargs["num_ctx"] = config.ollama_num_ctx
+                return OllamaProvider(**kwargs)
+            if config.provider == "gemini":
+                from .llm.gemini import GeminiProvider
+                kwargs = {"model": model, "thinking_level": thinking or "medium",
+                          "timeout": config.gemini_timeout_seconds}
+                if temperature is not None:
+                    kwargs["temperature"] = temperature
+                return GeminiProvider(**kwargs)
+            return DeterministicProvider()
         if provider is not None:
             self.provider = provider
-        elif config.provider == "ollama":
-            from .llm.ollama import OllamaProvider
-            self.provider = OllamaProvider(
-                host=config.ollama_host, model=config.llm_model, think=config.ollama_think,
-                num_gpu=config.ollama_num_gpu,
-            )
-        elif config.provider == "gemini":
-            from .llm.gemini import GeminiProvider
-            self.provider = GeminiProvider(
-                model=config.llm_model, thinking_level=config.gemini_thinking_level,
-                timeout=config.gemini_timeout_seconds,
-            )
+            if split:
+                from copy import copy
+                planner_provider = copy(provider)
+                for name, value in (("model", planner_model), ("think", planner_thinking),
+                                    ("thinking_level", planner_thinking), ("temperature", planner_temperature),
+                                    ("num_ctx", config.ollama_num_ctx)):
+                    if hasattr(planner_provider, name) or name in {"model", "think", "thinking_level", "temperature", "num_ctx"}:
+                        setattr(planner_provider, name, value)
+            else:
+                planner_provider = provider
         else:
-            self.provider = DeterministicProvider()
+            self.provider = make_client(executor_model, executor_thinking, executor_temperature)
+            planner_provider = make_client(planner_model, planner_thinking, planner_temperature) if split else self.provider
         self.planner = Planner(
-            self.provider if config.provider in _LLM_PROVIDERS else None,
+            planner_provider if config.provider in _LLM_PROVIDERS else None,
             context_mode=config.context_mode,
         )
+        self.planner_model = planner_model
+        self.executor_model = executor_model
+        self.planner_thinking = planner_thinking
+        self.executor_thinking = executor_thinking
         self.verifier = Verifier()
         self.manager = MEAManager()
         self.last_run_trace: RunTrace | None = None
@@ -96,7 +135,8 @@ class Orchestrator:
             metadata=_provider_metadata(self.config),
         )
         if created_telemetry:
-            collector.emit("execution_started", {"provider": self.config.provider}, round_number=round_id)
+            collector.emit("execution_started", {"provider": self.config.provider,
+                "context_mode": self.config.context_mode}, round_number=round_id)
         with self.store.task_lock(task_id):
             if persistent_state is None:
                 result = self._run_with_ownership(
@@ -128,6 +168,10 @@ class Orchestrator:
             ),
             task_id=task_id,
         )
+        state.transient["round_index"] = round_id
+        if persistent_state is not None and persistent_state.rounds:
+            previous_verification = persistent_state.rounds[-1].verification_result
+            state.transient["last_verification_failed"] = previous_verification != "verified"
         obs = ObservationBundle(state.task_id)
         planning_telemetry_emitted = False
         self._save_event(state, "task_created")
@@ -147,8 +191,15 @@ class Orchestrator:
                 contract=contract,
             )
             planning_payload = {"success": True,
+                "role": "planner", "model": self.planner_model, "thinking": self.planner_thinking,
+                "context_mode": self.config.context_mode,
+                "adaptive_tier": state.transient.get("adaptive_tier"),
+                "adaptive_reason": state.transient.get("adaptive_reason"),
                 "local_duration_ms": round((perf_counter() - planning_started) * 1000, 3),
                 "duration_source": "locally_measured"}
+            if self.config.context_mode == "adaptive":
+                planning_payload.update(adaptive_tier=state.transient.get("adaptive_tier"),
+                                        adaptive_reason=state.transient.get("adaptive_reason"))
             telemetry.emit("planning_completed", planning_payload, round_number=round_id)
             if self.config.provider in _LLM_PROVIDERS:
                 telemetry.emit("llm_invocation_completed", {"role": "planning", **planning_payload,
@@ -239,6 +290,7 @@ class Orchestrator:
                 self.repository, self.provider, journal=journal, telemetry=telemetry,
                 round_number=round_id, context_mode=self.config.context_mode,
             )
+            state.transient["round_index"] = round_id
             replanning = ReplanningController(self.config, self.verifier, state=state)
             while executor.eligible_step(state):
                 before_records = len(obs.execution_records)
@@ -285,6 +337,7 @@ class Orchestrator:
                         step.status = StepStatus.PENDING
                     continue
                 if decision == ReplanDecisionKind.REPLAN and contract is not None and state.plan is not None:
+                    state.transient["replan_count"] = int(state.transient.get("replan_count", 0)) + 1
                     old_plan = state.plan
                     replan_snapshot = self.repository.inspect()
                     replan_started = perf_counter()
@@ -308,7 +361,10 @@ class Orchestrator:
                                     else "unavailable"
                                 )
                                 telemetry.emit("llm_invocation_completed", {
-                                    "role": "planning", "phase": "replanning",
+                                    "role": "planner", "stage": "replanning", "model": self.planner_model,
+                                    "thinking": self.planner_thinking, "context_mode": self.config.context_mode,
+                                    "adaptive_tier": state.transient.get("adaptive_tier"),
+                                    "adaptive_reason": state.transient.get("adaptive_reason"),
                                     "success": usage.get("success", False), "usage": usage,
                                     "token_measurement_source": measurement,
                                     "local_duration_ms": round((perf_counter() - replan_started) * 1000, 3),
@@ -353,7 +409,12 @@ class Orchestrator:
                 has_prior_verified_mutation=has_prior_verified_mutation,
             )
             if telemetry: telemetry.emit("verification_completed", {"status": verification.status.value,
-                "failure_count": len(verification.failures), "local_duration_ms": round((perf_counter() - verification_started) * 1000, 3), "duration_source": "locally_measured"}, round_number=round_id)
+                "failure_count": len(verification.failures), "local_duration_ms": round((perf_counter() - verification_started) * 1000, 3), "duration_source": "locally_measured",
+                "context_mode": self.config.context_mode,
+                "adaptive_tier": state.transient.get("adaptive_tier"),
+                "adaptive_reason": state.transient.get("adaptive_reason")}, round_number=round_id)
+            state.transient["last_verification_failed"] = not verification.verified
+            state.transient["last_verification_failure"] = verification.failures[:3]
             obs.audit_result = verification
             state.transient["verification_result"] = verification.to_dict()
             checkpoint_runtime(

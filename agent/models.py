@@ -605,8 +605,16 @@ class AgentConfig:
     max_safe_retries: int = 1
     no_progress_threshold: int = 2
     max_token_estimate: int = 20_000
-    context_mode: Literal["baseline", "compact"] = "baseline"
+    context_mode: Literal["baseline", "compact", "adaptive"] = "baseline"
+    planner_llm_model: str | None = None
+    executor_llm_model: str | None = None
+    planner_thinking: str | None = None
+    executor_thinking: str | None = None
+    temperature: float | None = None
+    planner_temperature: float | None = None
+    executor_temperature: float | None = None
+    ollama_num_ctx: int | None = None
 
     def __post_init__(self) -> None:
-        if self.context_mode not in {"baseline", "compact"}:
-            raise ValueError("context_mode must be 'baseline' or 'compact'")
+        if self.context_mode not in {"baseline", "compact", "adaptive"}:
+            raise ValueError("context_mode must be 'baseline', 'compact', or 'adaptive'")

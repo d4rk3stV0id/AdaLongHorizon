@@ -430,8 +430,8 @@ def build_execution_summary(state_root: str | Path, execution_id: str) -> dict[s
             checkpoints_created += 1
         elif etype == "llm_invocation_completed":
             llm_calls += 1
-            if payload.get("role") == "planning":
-                if payload.get("phase") == "replanning":
+            if payload.get("role") in {"planning", "planner"}:
+                if payload.get("phase") == "replanning" or payload.get("stage") == "replanning":
                     planning_calls += 1
                 else:
                     rnum = ev.get("round_number")
@@ -537,7 +537,7 @@ def build_execution_summary(state_root: str | Path, execution_id: str) -> dict[s
 
     rounds = max(round_started_count, len(round_numbers))
 
-    return {
+    summary = {
         "schema_version": SUMMARY_SCHEMA_VERSION,
         "task_id": task_id,
         "execution_id": execution_id,
@@ -601,6 +601,14 @@ def build_execution_summary(state_root: str | Path, execution_id: str) -> dict[s
             "tool_actions": tool_completed if tool_completed else tool_started,
         },
     }
+    if any(isinstance(event.get("payload"), dict)
+           and event["payload"].get("context_mode") == "adaptive" for event in events):
+        tiers = [event["payload"].get("adaptive_tier") for event in events
+                 if isinstance(event.get("payload"), dict)
+                 and event["payload"].get("adaptive_tier") in {0, 1, 2}]
+        summary["adaptive_tiers_used"] = sorted(set(tiers))
+        summary["adaptive_max_tier"] = max(tiers) if tiers else 0
+    return summary
 
 
 def write_execution_summary(
