@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.errors import LLMConnectionError, LLMResponseError
-from agent.llm.gemini import GeminiProvider
+from agent.llm.gemini import GeminiProvider, _resolve_api_version
 from agent.models import BudgetLedger, IssueSpec, PlanStep, RepositorySnapshot, TaskState
 
 
@@ -184,6 +184,57 @@ def test_sdk_client_uses_configured_timeout_and_one_attempt(monkeypatch):
     assert captured["api_key"] == "test-key-never-logged"
     assert captured["http_options"].timeout == 7500
     assert captured["http_options"].retry_options.attempts == 1
+    assert captured["http_options"].api_version == "v1"
+
+
+def test_stable_and_preview_models_resolve_expected_api_versions():
+    assert _resolve_api_version("gemini-3.5-flash-lite") == "v1"
+    assert _resolve_api_version("gemini-3.8-flash") == "v1"
+    assert _resolve_api_version("gemini-4-hydrogen") == "v1"
+    assert _resolve_api_version("gemini-3.6-flash") == "v1"
+    assert _resolve_api_version("gemini-3-flash-preview") == "v1beta"
+    assert _resolve_api_version("models/gemini-3.1-pro-preview") == "v1beta"
+
+
+def test_preview_model_passes_v1beta_to_sdk_http_options(monkeypatch):
+    captured = {}
+    google = ModuleType("google")
+    google.__path__ = []
+    genai = ModuleType("google.genai")
+    types = SimpleNamespace(
+        HttpOptions=lambda **kwargs: SimpleNamespace(**kwargs),
+        HttpRetryOptions=lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+    genai.types = types
+    genai.Client = lambda **kwargs: captured.update(kwargs) or FakeClient(_response())
+    google.genai = genai
+    monkeypatch.setitem(sys.modules, "google", google)
+    monkeypatch.setitem(sys.modules, "google.genai", genai)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    provider = GeminiProvider(model="gemini-3-flash-preview")
+
+    assert provider.api_version == "v1beta"
+    assert captured["http_options"].api_version == "v1beta"
+
+
+def test_explicit_and_environment_api_version_overrides(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_VERSION", "v1beta")
+    assert GeminiProvider(model="gemini-3.5-flash-lite", client=FakeClient()).api_version == "v1beta"
+    assert GeminiProvider(model="gemini-3-flash-preview", api_version="v1", client=FakeClient()).api_version == "v1"
+    assert _resolve_api_version("gemini-3-flash-preview", "v1") == "v1"
+
+
+@pytest.mark.parametrize("value", ["", "v2", "V1", "beta"])
+def test_invalid_api_version_is_rejected(value, monkeypatch):
+    with pytest.raises(ValueError, match="api_version must be 'v1' or 'v1beta'"):
+        GeminiProvider(model="gemini-3.5-flash-lite", api_version=value, client=FakeClient())
+    monkeypatch.setenv("GEMINI_API_VERSION", value)
+    if value:
+        with pytest.raises(ValueError, match="api_version must be 'v1' or 'v1beta'"):
+            GeminiProvider(model="gemini-3.5-flash-lite", client=FakeClient())
+    else:
+        assert GeminiProvider(model="gemini-3.5-flash-lite", client=FakeClient()).api_version == "v1"
 
 
 def test_run_manifest_excludes_secret_and_unselected_provider_settings(monkeypatch):

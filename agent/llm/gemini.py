@@ -14,6 +14,21 @@ from ..models import BudgetLedger, IssueSpec, PlanStep, RepositorySnapshot, Task
 from .base import LLMResponse
 
 
+def _resolve_api_version(model: str, explicit_api_version: str | None = None) -> str:
+    """Choose the stable API by default, opting preview models into v1beta."""
+    configured = explicit_api_version
+    if configured is None:
+        configured = os.getenv("GEMINI_API_VERSION")
+        if configured is not None and not configured.strip():
+            configured = None
+    if configured is not None:
+        version = configured.strip()
+        if version not in {"v1", "v1beta"}:
+            raise ValueError("Gemini api_version must be 'v1' or 'v1beta'")
+        return version
+    return "v1beta" if "preview" in model.strip().lower() else "v1"
+
+
 class GeminiProvider:
     """Normalize Gemini structured JSON responses to AdaLongHorizon's LLMResponse."""
 
@@ -26,6 +41,7 @@ class GeminiProvider:
         api_key: str | None = None,
         thinking_level: str = "medium",
         temperature: float | None = None,
+        api_version: str | None = None,
         timeout: float = 120.0,
         client: Any | None = None,
         max_retries: int = 2,
@@ -48,6 +64,7 @@ class GeminiProvider:
                 or retry_max_delay <= 0):
             raise ValueError("Gemini retry_max_delay must be positive")
         self.model = model.strip()
+        self.api_version = _resolve_api_version(self.model, api_version)
         self.thinking_level = thinking_level
         self.temperature = temperature
         self.timeout = timeout
@@ -55,10 +72,10 @@ class GeminiProvider:
         self.sleep = sleep or time_sleep
         self.retry_base_delay = float(retry_base_delay)
         self.retry_max_delay = float(retry_max_delay)
-        self.client = client if client is not None else self._make_client(api_key, timeout)
+        self.client = client if client is not None else self._make_client(api_key, timeout, self.api_version)
 
     @staticmethod
-    def _make_client(api_key: str | None, timeout: float) -> Any:
+    def _make_client(api_key: str | None, timeout: float, api_version: str = "v1") -> Any:
         key = api_key or os.getenv("GEMINI_API_KEY")
         if not key:
             raise LLMConnectionError("GEMINI_API_KEY is required when ADA_AGENT_PROVIDER=gemini")
@@ -72,6 +89,7 @@ class GeminiProvider:
         # One attempt prevents SDK retries from multiplying calls or consuming
         # free-tier quota invisibly. Orchestration owns any later retry decision.
         http_options = types.HttpOptions(
+            api_version=api_version,
             timeout=round(timeout * 1000),
             retry_options=types.HttpRetryOptions(attempts=1),
         )
