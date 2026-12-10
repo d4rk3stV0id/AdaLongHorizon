@@ -44,10 +44,10 @@ class GeminiProvider:
         api_version: str | None = None,
         timeout: float = 120.0,
         client: Any | None = None,
-        max_retries: int = 2,
+        max_retries: int = 5,
         sleep: Callable[[float], None] | None = None,
-        retry_base_delay: float = 2.0,
-        retry_max_delay: float = 8.0,
+        retry_base_delay: float = 3.0,
+        retry_max_delay: float = 30.0,
     ):
         if not isinstance(model, str) or not model.strip():
             raise ValueError("Gemini model must be a non-empty string")
