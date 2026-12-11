@@ -168,9 +168,9 @@ def test_executor_context_bounding(tmp_path: Path):
     executed = executor.execute_next(state, snapshot, bundle)
     assert executed is True
 
-    # Check bounded context passed to provider
+    # Check bounded context passed to provider (full files list preserved for scoring)
     bound_issue, bound_step, bound_snap, _ = mock_prov.received_context
-    assert len(bound_snap.files) == 100
+    assert len(bound_snap.files) == 200
     assert len(bound_snap.instructions) <= 8
     for v in bound_snap.instructions.values():
         assert len(v) <= 8000

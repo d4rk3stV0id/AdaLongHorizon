@@ -7,7 +7,7 @@ from enum import StrEnum
 from hashlib import sha256
 import json
 
-from .errors import ActionValidationError, BudgetExceeded
+from .errors import ActionValidationError, BudgetExceeded, LLMConnectionError
 from .manager import BoundedExecutionContract
 from .models import (
     AgentConfig, ExecutionOutcome, ExecutionOutcomeKind, ExecutionRecord,
@@ -26,16 +26,35 @@ class ReplanDecisionKind(StrEnum):
 class ReplanningController:
     """Owns policy only; it cannot update persistent requirement state."""
 
-    def __init__(self, config: AgentConfig, verifier: Verifier, state: TaskState | None = None):
+    def __init__(
+        self,
+        config: AgentConfig,
+        verifier: Verifier,
+        state: TaskState | None = None,
+        contract: BoundedExecutionContract | None = None,
+        snapshot: RepositorySnapshot | None = None,
+    ):
         self.config = config
         self.verifier = verifier
         self.outcomes: list[ExecutionOutcome] = []
         self.history: list[ReplanHistoryEntry] = []
         self._replans = 0
         self._retries: dict[str, int] = {}
+        self._step_retries: dict[str, int] = {}
         self._seen: set[str] = set()
         if state is not None:
             self._restore_from_state(state)
+            if state.plan is not None and contract is not None and snapshot is not None:
+                self.register_plan(state.plan, contract, snapshot)
+
+    def register_plan(
+        self,
+        plan: Plan,
+        contract: BoundedExecutionContract,
+        snapshot: RepositorySnapshot,
+    ) -> None:
+        """Record an active plan's fingerprint so replan #1 cannot repeat it."""
+        self._seen.add(self.plan_fingerprint(plan, contract, snapshot))
 
     def _restore_from_state(self, state: TaskState) -> None:
         """Restore M4 replanning history and prior outcomes from durable task state."""
@@ -78,27 +97,38 @@ class ReplanningController:
                 continue
             self.outcomes.append(outcome)
 
-    def classify(self, record: ExecutionRecord | None, assessment: IntermediateAssessment | None = None,
-                 error: Exception | None = None) -> ExecutionOutcome:
+    def classify(
+        self,
+        record: ExecutionRecord | None,
+        assessment: IntermediateAssessment | None = None,
+        error: Exception | None = None,
+        *,
+        step_id: str | None = None,
+    ) -> ExecutionOutcome:
         if error is not None:
             detail = f"{type(error).__name__}: {error}"
             lower = detail.lower()
             if isinstance(error, BudgetExceeded):
                 reason = InvalidationReason.BUDGET_EXHAUSTED
                 kind = ExecutionOutcomeKind.TERMINAL_BLOCKER
-            elif isinstance(error, ActionValidationError):
-                return self._outcome(error.step_id, ExecutionOutcomeKind.NO_PROGRESS,
-                                     InvalidationReason.REPEATED_NO_PROGRESS, False, detail)
-            elif "permission" in lower:
-                reason = InvalidationReason.PERMISSION_DENIED
-                kind = ExecutionOutcomeKind.TERMINAL_BLOCKER
-            elif "timeout" in lower or "connection" in lower:
-                reason, kind = InvalidationReason.TRANSIENT_TIMEOUT, ExecutionOutcomeKind.RECOVERABLE_FAILURE
-            else:
-                reason, kind = InvalidationReason.UNAVAILABLE_OPERATION, ExecutionOutcomeKind.OPERATION_BLOCKED
-            return self._outcome(None, kind, reason, False, detail)
+                return self._outcome(step_id, kind, reason, False, detail)
+            if isinstance(error, ActionValidationError):
+                return self._outcome(error.step_id or step_id, ExecutionOutcomeKind.NO_PROGRESS,
+                                     InvalidationReason.REPEATED_NO_PROGRESS, True, detail)
+            if "permission" in lower:
+                return self._outcome(step_id, ExecutionOutcomeKind.TERMINAL_BLOCKER,
+                                     InvalidationReason.PERMISSION_DENIED, False, detail)
+            if isinstance(error, LLMConnectionError) or "timeout" in lower or "connection" in lower:
+                reason = (
+                    InvalidationReason.TRANSIENT_PROVIDER
+                    if isinstance(error, LLMConnectionError) and "timed out" not in lower
+                    else InvalidationReason.TRANSIENT_TIMEOUT
+                )
+                return self._outcome(step_id, ExecutionOutcomeKind.RECOVERABLE_FAILURE, reason, True, detail)
+            return self._outcome(step_id, ExecutionOutcomeKind.OPERATION_BLOCKED,
+                                 InvalidationReason.UNAVAILABLE_OPERATION, False, detail)
         if record is None:
-            return self._outcome(None, ExecutionOutcomeKind.TERMINAL_BLOCKER, InvalidationReason.UNAVAILABLE_OPERATION, False, "no execution record")
+            return self._outcome(step_id, ExecutionOutcomeKind.TERMINAL_BLOCKER, InvalidationReason.UNAVAILABLE_OPERATION, False, "no execution record")
         result = record.tool_result
         detail = result.stderr or result.stdout or "tool attempt completed"
         if result.success and assessment and assessment.status == AssessmentStatus.ACHIEVED:
@@ -107,9 +137,12 @@ class ReplanningController:
             return self._outcome(record.step_id, ExecutionOutcomeKind.RECOVERABLE_FAILURE,
                                  InvalidationReason.TRANSIENT_TIMEOUT, True, detail)
         lower = detail.lower()
-        if "old_text was not found in target file" in lower:
+        if "old_text was not found" in lower:
             return self._outcome(record.step_id, ExecutionOutcomeKind.PLAN_INVALIDATED,
-                                 InvalidationReason.CONTRADICTED_ASSUMPTION, False, detail)
+                                 InvalidationReason.CONTRADICTED_ASSUMPTION, True, detail)
+        if "old_text was found multiple times" in lower or "old_text matched" in lower:
+            return self._outcome(record.step_id, ExecutionOutcomeKind.OPERATION_BLOCKED,
+                                 InvalidationReason.CONTRADICTED_ASSUMPTION, True, detail)
         if "permission" in lower:
             return self._outcome(record.step_id, ExecutionOutcomeKind.TERMINAL_BLOCKER,
                                  InvalidationReason.PERMISSION_DENIED, False, detail)
@@ -128,15 +161,23 @@ class ReplanningController:
             return ReplanDecisionKind.CONTINUE
         if outcome.kind == ExecutionOutcomeKind.TERMINAL_BLOCKER:
             return ReplanDecisionKind.BLOCK
-        # Ambiguous transient outcomes are retried only after an assessment proves absent postcondition.
-        if outcome.retryable and assessment and assessment.status == AssessmentStatus.NOT_ACHIEVED:
+        step_key = outcome.step_id or "-"
+        # Bounded in-stage retry for fixable/transient failures when postcondition is not achieved.
+        if outcome.retryable and (assessment is None or assessment.status != AssessmentStatus.ACHIEVED):
             used = self._retries.get(outcome.signature, 0)
-            if used < self.config.max_safe_retries:
+            step_used = self._step_retries.get(step_key, 0)
+            if used < self.config.max_safe_retries and step_used < max(self.config.max_safe_retries * 2, 0):
                 self._retries[outcome.signature] = used + 1
+                self._step_retries[step_key] = step_used + 1
                 return ReplanDecisionKind.RETRY
         equivalents = sum(item.signature == outcome.signature for item in self.outcomes)
         if outcome.kind == ExecutionOutcomeKind.NO_PROGRESS and equivalents < self.config.no_progress_threshold:
-            return ReplanDecisionKind.RETRY if self._retries.get(outcome.signature, 0) < self.config.max_safe_retries else ReplanDecisionKind.REPLAN
+            used = self._retries.get(outcome.signature, 0)
+            if used < self.config.max_safe_retries:
+                self._retries[outcome.signature] = used + 1
+                self._step_retries[step_key] = self._step_retries.get(step_key, 0) + 1
+                return ReplanDecisionKind.RETRY
+            return ReplanDecisionKind.REPLAN if self._replans < self.config.max_replans else ReplanDecisionKind.BLOCK
         return ReplanDecisionKind.REPLAN if self._replans < self.config.max_replans else ReplanDecisionKind.BLOCK
 
     def context(self, state: TaskState, contract: BoundedExecutionContract, snapshot: RepositorySnapshot) -> dict:
@@ -153,8 +194,15 @@ class ReplanningController:
                                  "tool": state.budget.max_tool_actions - state.budget.tool_actions},
         }
 
-    def validate_candidate(self, candidate: Plan, state: TaskState, contract: BoundedExecutionContract,
-                           snapshot: RepositorySnapshot) -> list[str]:
+    def validate_candidate(
+        self,
+        candidate: Plan,
+        state: TaskState,
+        contract: BoundedExecutionContract,
+        snapshot: RepositorySnapshot,
+        *,
+        outcome: ExecutionOutcome | None = None,
+    ) -> list[str]:
         errors = candidate.validate()
         if candidate.issue_id != contract.issue_id:
             errors.append("candidate plan has a different issue")
@@ -167,8 +215,14 @@ class ReplanningController:
             errors.append("candidate unnecessarily reintroduces completed subgoals")
         if state.budget.llm_calls + len(candidate.steps) > state.budget.max_llm_calls:
             errors.append("candidate exceeds remaining LLM budget")
+        effective_outcome = outcome if outcome is not None else (self.outcomes[-1] if self.outcomes else None)
+        transient_provider_failure = (
+            effective_outcome is not None
+            and effective_outcome.kind == ExecutionOutcomeKind.RECOVERABLE_FAILURE
+            and effective_outcome.reason in {InvalidationReason.TRANSIENT_TIMEOUT, InvalidationReason.TRANSIENT_PROVIDER}
+        )
         fingerprint = self.plan_fingerprint(candidate, contract, snapshot)
-        if fingerprint in self._seen:
+        if fingerprint in self._seen and not transient_provider_failure:
             errors.append("candidate repeats an equivalent strategy in an unchanged environment")
         return errors
 

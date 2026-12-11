@@ -1,11 +1,119 @@
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import os
 from pathlib import Path
 
 from ..errors import RepositoryError
 from ..models import RepositorySnapshot, ToolResult
 from .command_runner import CommandRunner
+
+
+def _nearest_candidate_hint(content_lines: list[str], old_lines: list[str]) -> str:
+    """Return a concise line hint when ``old_text`` fails to match."""
+    anchors = [line.strip() for line in old_lines if line.strip()]
+    if not anchors or not content_lines:
+        return ""
+    anchor = max(anchors, key=len)
+    best_line = 0
+    best_score = 0.0
+    best_text = ""
+    for idx, raw_line in enumerate(content_lines, start=1):
+        candidate = raw_line.strip()
+        if not candidate:
+            continue
+        if anchor in candidate or candidate in anchor:
+            score = 0.95
+        else:
+            score = SequenceMatcher(None, anchor[:120], candidate[:120]).ratio()
+        if score > best_score:
+            best_score = score
+            best_line = idx
+            best_text = candidate
+    if best_line and best_score >= 0.55:
+        preview = best_text[:80] + ("..." if len(best_text) > 80 else "")
+        return f" (nearest candidate at line {best_line}: {preview!r})"
+    return ""
+
+
+def _resolve_edit_span(content: str, old_text: str, index: int) -> tuple[int, int]:
+    """Find a unique span for ``old_text`` via exact match or unique trailing-ws line match."""
+    old_norm_text = old_text.replace("\r\n", "\n")
+    positions: list[int] = []
+    pos = content.find(old_norm_text)
+    while pos >= 0:
+        positions.append(pos)
+        pos = content.find(old_norm_text, pos + 1)
+    if len(positions) == 1:
+        return positions[0], positions[0] + len(old_norm_text)
+    if len(positions) > 1:
+        line_nums = ", ".join(str(content[:p].count("\n") + 1) for p in positions)
+        raise ValueError(
+            f"edit {index} old_text was found multiple times ({len(positions)} matches) "
+            f"at lines {line_nums}; include more surrounding lines"
+        )
+
+    content_lines = content.splitlines(keepends=True)
+    old_lines = old_norm_text.splitlines()
+    if old_lines and any(line.strip() for line in old_lines):
+        line_starts: list[int] = []
+        offset = 0
+        for raw_line in content_lines:
+            line_starts.append(offset)
+            offset += len(raw_line)
+        old_stripped = [line.rstrip(" \t") for line in old_lines]
+        old_ends_nl = old_norm_text.endswith("\n")
+        span_len = len(old_stripped)
+        matched_starts: list[int] = []
+        for idx in range(len(content_lines) - span_len + 1):
+            if old_ends_nl and not content_lines[idx + span_len - 1].endswith("\n"):
+                continue
+            if all(content_lines[idx + k].rstrip(" \t\r\n") == old_stripped[k] for k in range(span_len)):
+                matched_starts.append(idx)
+        if len(matched_starts) == 1:
+            s_idx = matched_starts[0]
+            e_idx = s_idx + span_len - 1
+            start = line_starts[s_idx]
+            tail = content_lines[e_idx] if old_ends_nl else content_lines[e_idx].rstrip("\r\n")
+            return start, line_starts[e_idx] + len(tail)
+        if len(matched_starts) > 1:
+            line_nums = ", ".join(str(idx + 1) for idx in matched_starts)
+            raise ValueError(
+                f"edit {index} old_text was found multiple times ({len(matched_starts)} trailing-whitespace matches) "
+                f"at lines {line_nums}; include more surrounding lines"
+            )
+
+    hint = _nearest_candidate_hint(content_lines, old_lines)
+    raise ValueError(f"edit {index} old_text was not found in target file{hint}")
+
+
+def apply_text_edits(content: str, edits: list[dict[str, str]]) -> str:
+    """Validate and apply non-overlapping edits atomically to normalized LF content."""
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("edits must be a non-empty list")
+    content = content.replace("\r\n", "\n")
+    ranges: list[tuple[int, int, str]] = []
+    for index, edit in enumerate(edits):
+        if not isinstance(edit, dict):
+            raise ValueError(f"edit {index} must be an object")
+        old_text = edit.get("old_text")
+        new_text = edit.get("new_text")
+        if not isinstance(old_text, str) or not old_text:
+            raise ValueError(f"edit {index} old_text must be a non-empty string")
+        if not isinstance(new_text, str):
+            raise ValueError(f"edit {index} new_text must be a string")
+        start, end = _resolve_edit_span(content, old_text, index)
+        ranges.append((start, end, new_text.replace("\r\n", "\n")))
+
+    ordered_ranges = sorted(ranges, key=lambda item: item[0])
+    for previous, current in zip(ordered_ranges, ordered_ranges[1:]):
+        if current[0] < previous[1]:
+            raise ValueError("requested edit ranges overlap")
+
+    updated = content
+    for start, end, replacement in sorted(ranges, key=lambda item: item[0], reverse=True):
+        updated = updated[:start] + replacement + updated[end:]
+    return updated
 
 
 class RepositoryAdapter:
@@ -15,10 +123,11 @@ class RepositoryAdapter:
     IGNORED = {
         ".git", ".venv", "venv", "__pycache__", ".pytest_cache",
         ".agent-state", ".ada_artifacts", "node_modules",
+        ".tox", ".eggs", ".mypy_cache", ".ruff_cache",
     }
 
-    def __init__(self, root: str | Path, max_file_bytes: int = 100_000,
-                 max_snapshot_files: int = 500, timeout: float = 30.0):
+    def __init__(self, root: str | Path, max_file_bytes: int = 500_000,
+                 max_snapshot_files: int = 2500, timeout: float = 30.0):
         candidate = Path(root).resolve(strict=True)
         if not candidate.is_dir():
             raise RepositoryError("workspace must be a directory")
@@ -64,33 +173,18 @@ class RepositoryAdapter:
         if path.stat().st_size > self.max_file_bytes:
             return ToolResult("edit_file", False, stderr="target file exceeds the read limit")
 
-        content = path.read_text(encoding="utf-8")
-        ranges: list[tuple[int, int, str]] = []
-        for index, edit in enumerate(edits):
-            if not isinstance(edit, dict):
-                return ToolResult("edit_file", False, stderr=f"edit {index} must be an object")
-            old_text = edit.get("old_text")
-            new_text = edit.get("new_text")
-            if not isinstance(old_text, str) or not old_text:
-                return ToolResult("edit_file", False, stderr=f"edit {index} old_text must be a non-empty string")
-            if not isinstance(new_text, str):
-                return ToolResult("edit_file", False, stderr=f"edit {index} new_text must be a string")
-            first = content.find(old_text)
-            if first < 0:
-                return ToolResult("edit_file", False, stderr=f"edit {index} old_text was not found in target file")
-            if content.find(old_text, first + 1) >= 0:
-                return ToolResult("edit_file", False, stderr=f"edit {index} old_text was found multiple times in target file")
-            ranges.append((first, first + len(old_text), new_text))
+        raw_text = path.read_bytes().decode("utf-8")
+        crlf_count = raw_text.count("\r\n")
+        lf_only_count = raw_text.count("\n") - crlf_count
+        uses_crlf = crlf_count > 0 and crlf_count >= lf_only_count
+        content = raw_text.replace("\r\n", "\n")
+        try:
+            updated = apply_text_edits(content, edits)
+        except ValueError as exc:
+            return ToolResult("edit_file", False, stderr=str(exc))
 
-        ordered_ranges = sorted(ranges, key=lambda item: item[0])
-        for previous, current in zip(ordered_ranges, ordered_ranges[1:]):
-            if current[0] < previous[1]:
-                return ToolResult("edit_file", False, stderr="requested edit ranges overlap")
-
-        updated = content
-        for start, end, new_text in sorted(ranges, key=lambda item: item[0], reverse=True):
-            updated = updated[:start] + new_text + updated[end:]
-        encoded = updated.encode("utf-8")
+        disk_text = updated.replace("\n", "\r\n") if uses_crlf else updated
+        encoded = disk_text.encode("utf-8")
         if len(encoded) > self.max_file_bytes:
             return ToolResult("edit_file", False, stderr="edit exceeds file size limit")
         path.write_bytes(encoded)
@@ -133,19 +227,22 @@ class RepositoryAdapter:
     def inspect(self) -> RepositorySnapshot:
         status = self.git(["status", "--short", "--branch"])
         commit = self.git(["rev-parse", "HEAD"]) or None
-        files: list[str] = []
+        all_files: list[str] = []
         instructions: dict[str, str] = {}
         for current, dirs, names in os.walk(self.root, followlinks=False):
             dirs[:] = sorted(d for d in dirs if d not in self.IGNORED and not (Path(current) / d).is_symlink())
             for name in sorted(names):
                 path = Path(current) / name
+                if path.is_symlink():
+                    continue
                 rel = path.relative_to(self.root).as_posix()
-                if len(files) >= self.max_snapshot_files:
-                    break
-                files.append(rel)
+                all_files.append(rel)
                 if name in self.INSTRUCTION_NAMES and path.stat().st_size <= self.max_file_bytes:
                     instructions[rel] = path.read_text(encoding="utf-8", errors="replace")
-        test_command = self.discover_test_command(files)
+        # Prioritize Python source files over non-code assets/fixtures when capping.
+        prioritized = sorted(all_files, key=lambda rel: (0 if rel.endswith(".py") else 1, rel))
+        files = prioritized[:self.max_snapshot_files]
+        test_command = self.discover_test_command(all_files)
         return RepositorySnapshot(str(self.root), files, instructions, status, commit, status, test_command)
 
     @staticmethod

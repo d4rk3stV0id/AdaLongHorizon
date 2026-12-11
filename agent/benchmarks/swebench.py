@@ -123,7 +123,7 @@ def load_swebench_task(
 
 def _run_git(args: list[str], *, cwd: Path | None = None, timeout: float = 300.0) -> str:
     result = subprocess.run(
-        ["git", *args], cwd=cwd, stdin=subprocess.DEVNULL,
+        ["git", "-c", "core.longpaths=true", *args], cwd=cwd, stdin=subprocess.DEVNULL,
         capture_output=True, text=True, timeout=timeout, check=False, shell=False,
     )
     if result.returncode:
@@ -171,7 +171,7 @@ class IsolatedSWEbenchWorkspace:
         self.path = Path(tempfile.mkdtemp(prefix="ada-swebench-", dir=parent)).resolve()
         self.repository = self.path / "repository"
         try:
-            _run_git(["clone", "--quiet", "--no-checkout", self.repository_url(self.task.repo), str(self.repository)], timeout=self.timeout)
+            _run_git(["clone", "--quiet", "--no-checkout", "-c", "core.longpaths=true", self.repository_url(self.task.repo), str(self.repository)], timeout=self.timeout)
             _run_git(["fetch", "--quiet", "--depth", "1", "origin", self.task.base_commit], cwd=self.repository, timeout=self.timeout)
             _run_git(["checkout", "--quiet", "--detach", "FETCH_HEAD"], cwd=self.repository, timeout=self.timeout)
             actual = _run_git(["rev-parse", "HEAD"], cwd=self.repository, timeout=self.timeout).lower()

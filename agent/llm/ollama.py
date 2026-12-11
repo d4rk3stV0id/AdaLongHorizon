@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import socket
@@ -18,47 +19,58 @@ _HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _PATH_HINT = re.compile(r"(?<![\w.-])(?:[\w.-]+[\\/])+[\w.-]+(?:\.py|\.toml|\.yml|\.yaml|\.json|\.md)?")
 _STATIC_DOCS = {"readme.md", "contributing.md", "code_of_conduct.md", "license", "license.md"}
 _UNSET = object()
+_ACTION_BRANCH_SCHEMAS: dict[str, dict[str, Any]] = {
+    "write_file": {
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": ["write_file"]},
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+        },
+        "required": ["type", "path", "content"],
+        "additionalProperties": False,
+    },
+    "edit_file": {
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": ["edit_file"]},
+            "path": {"type": "string"},
+            "edits": {"type": "array", "items": {
+                "type": "object",
+                "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}},
+                "required": ["old_text", "new_text"],
+                "additionalProperties": False,
+            }},
+        },
+        "required": ["type", "path", "edits"],
+        "additionalProperties": False,
+    },
+    "finish": {
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": ["finish"]},
+            "message": {"type": "string"},
+        },
+        "required": ["type", "message"],
+        "additionalProperties": False,
+    },
+}
+
 ACTION_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {"type": {"type": "string", "enum": ["write_file", "edit_file", "finish"]}},
     "required": ["type"],
-    "anyOf": [
-        {
-            "type": "object",
-            "properties": {
-                "type": {"type": "string", "enum": ["write_file"]},
-                "path": {"type": "string"},
-                "content": {"type": "string"},
-            },
-            "required": ["type", "path", "content"],
-            "additionalProperties": False,
-        },
-        {
-            "type": "object",
-            "properties": {
-                "type": {"type": "string", "enum": ["edit_file"]},
-                "path": {"type": "string"},
-                "edits": {"type": "array", "items": {
-                    "type": "object",
-                    "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}},
-                    "required": ["old_text", "new_text"],
-                    "additionalProperties": False,
-                }},
-            },
-            "required": ["type", "path", "edits"],
-            "additionalProperties": False,
-        },
-        {
-            "type": "object",
-            "properties": {
-                "type": {"type": "string", "enum": ["finish"]},
-                "message": {"type": "string"},
-            },
-            "required": ["type", "message"],
-            "additionalProperties": False,
-        },
-    ],
+    "anyOf": [copy.deepcopy(_ACTION_BRANCH_SCHEMAS[name]) for name in ("write_file", "edit_file", "finish")],
 }
+
+
+def action_response_schema(expected_action_type: str | None = None) -> dict[str, Any]:
+    """Return the Executor JSON schema, pinned to ``expected_action_type`` when provided."""
+    if expected_action_type is None:
+        return copy.deepcopy(ACTION_RESPONSE_SCHEMA)
+    if expected_action_type not in _ACTION_BRANCH_SCHEMAS:
+        raise ValueError(f"unsupported expected_action_type: {expected_action_type!r}")
+    return copy.deepcopy(_ACTION_BRANCH_SCHEMAS[expected_action_type])
 
 
 def _compact_text(value: Any, limit: int = 1800) -> str:
@@ -80,10 +92,10 @@ def _path_hints(*values: Any) -> set[str]:
 
 def _relevant_paths(paths: list[str], hints: set[str], limit: int, *, omit_docs: bool = False) -> list[str]:
     indexed = list(dict.fromkeys(str(path) for path in paths if path))
-    def score(path: str) -> tuple[int, int]:
+    def score(path: str, idx: int) -> tuple[int, int]:
         normalized = path.replace("\\", "/").lower()
         if omit_docs and normalized.rsplit("/", 1)[-1] in _STATIC_DOCS:
-            return (-100, -indexed.index(path))
+            return (-100, -idx)
         basename = normalized.rsplit("/", 1)[-1]
         value = 0
         if normalized in hints:
@@ -94,8 +106,10 @@ def _relevant_paths(paths: list[str], hints: set[str], limit: int, *, omit_docs:
             value += 20
         if basename.endswith(".py"):
             value += 2
-        return value, -indexed.index(path)
-    return [path for path in sorted(indexed, key=score, reverse=True) if score(path)[0] >= 0][:limit]
+        return value, -idx
+    scored = [(score(path, idx), path) for idx, path in enumerate(indexed)]
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [path for key, path in scored if key[0] >= 0][:limit]
 
 
 def _compact_requirements(issue: IssueSpec, persistent: Any = None) -> list[str]:
@@ -180,6 +194,45 @@ def _compact_replanning_context(context: Any, tier: int = 0) -> dict[str, Any]:
     }
 
 
+def _target_file_context(snapshot: RepositorySnapshot) -> tuple[str, str, str]:
+    """Render target file contents with an honest full-vs-excerpt header and diagnostics."""
+    target_contents = json.dumps(snapshot.target_file_contents, ensure_ascii=False) if snapshot.target_file_contents else "None"
+    notes = getattr(snapshot, "target_file_notes", None) or {}
+    has_excerpt = any(
+        "# [EXCERPT:" in value or "[content truncated" in value
+        for value in snapshot.target_file_contents.values()
+    )
+    if has_excerpt or notes:
+        header = (
+            "Current contents of expected existing files (partial excerpts or missing/unreadable targets noted below "
+            "— copy old_text verbatim ONLY from shown lines):"
+        )
+        notes_block = f"\nTarget File Status:\n{json.dumps(notes, ensure_ascii=False)}\n" if notes else ""
+    else:
+        header = "Current contents of expected existing files (full contents):"
+        notes_block = ""
+    return header, target_contents, notes_block
+
+
+def _previous_action_error_block(step: PlanStep, state: TaskState, *, limit: int) -> str:
+    """Return a bounded diagnostic block for retries after validation or tool failures."""
+    messages: list[str] = []
+    for key in ("last_action_validation_error", "last_action_error"):
+        record = state.transient.get(key)
+        if not isinstance(record, dict):
+            continue
+        record_step = record.get("step_id")
+        if record_step not in (None, step.step_id):
+            continue
+        detail = record.get("message") or record.get("error")
+        if isinstance(detail, str) and detail.strip():
+            messages.append(detail.strip())
+    if not messages:
+        return ""
+    joined = _compact_text(" | ".join(dict.fromkeys(messages)), limit)
+    return f"\nPrevious Attempt Error (fix this in your next action):\n{joined}\n"
+
+
 def _compact_action_messages(
     issue: IssueSpec, step: PlanStep, snapshot: RepositorySnapshot, state: TaskState,
 ) -> list[dict[str, str]]:
@@ -203,7 +256,8 @@ def _compact_action_messages(
                                 for path, text in instruction_items[:3])[:1800] or "None"
     issue_description = _compact_text(issue.description, 1000 if tier == 2 else 2500 if tier == 1 else 3500)
     criteria = _compact_requirements(issue)
-    target_contents = json.dumps(snapshot.target_file_contents, ensure_ascii=False) if snapshot.target_file_contents else "None"
+    target_header, target_contents, target_notes_block = _target_file_context(snapshot)
+    error_block = _previous_action_error_block(step, state, limit=900)
     files_text = "\n".join(files) if files else "None"
     user_prompt = (
         f"Task Issue: {issue.title}\nDescription: {issue_description}\n"
@@ -212,7 +266,8 @@ def _compact_action_messages(
         f"Expected Files: {', '.join(step.expected_files) if step.expected_files else 'None'}\n\n"
         f"Relevant Repository Instructions:\n{instructions}\n\n"
         f"Relevant Available Files:\n{files_text}\n\n"
-        f"Current contents of expected existing files (preserved in full):\n{target_contents}\n\n"
+        f"{target_header}\n{target_contents}{target_notes_block}\n"
+        f"{error_block}"
         f"Planned Action Type: {step.action_type}\n"
         "The action type must match the planned action_type exactly. Use edit_file for localized changes and write_file "
         "only for new files or explicitly requested full replacement. Include all imports required by tests."
@@ -255,6 +310,8 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
         f"Project instructions:\n{instructions}\n\n"
         f"Test command: {json.dumps(snapshot.test_command)}\nGit status: {_compact_text(snapshot.git_status, 900)}\n"
         "Ground the plan in the issue, available files, and instructions. Plan only pending requirements; absent paths are new files. "
+        "Edit the relevant repository source files directly; do NOT create standalone reproduction scripts (such as reproduce_issue.py) "
+        "because the Executor cannot run arbitrary scripts and untracked scripts pollute the patch. "
         "Use small file mutation steps, edit_file for localized changes, write_file for new/full replacement files. "
         "Dependencies must refer to step IDs in this plan. Return only the object matching the provided JSON Schema."
     )
@@ -509,7 +566,10 @@ class OllamaProvider:
         state: TaskState,
     ) -> LLMResponse:
         """Propose an action for the current step formatted as structured JSON."""
-        return self.chat(self.build_action_messages(issue, step, snapshot, state), format=ACTION_RESPONSE_SCHEMA)
+        return self.chat(
+            self.build_action_messages(issue, step, snapshot, state),
+            format=action_response_schema(getattr(step, "action_type", None)),
+        )
 
     @staticmethod
     def build_action_messages(
@@ -533,6 +593,8 @@ class OllamaProvider:
         )
 
         files_context = "\n".join(snapshot.files[:50])
+        target_header, target_contents, target_notes_block = _target_file_context(snapshot)
+        error_block = _previous_action_error_block(step, state, limit=1500)
         user_prompt = (
             f"Task Issue: {issue.title}\n"
             f"Description: {issue.description}\n\n"
@@ -541,7 +603,8 @@ class OllamaProvider:
             f"Expected Files: {', '.join(step.expected_files) if step.expected_files else 'None'}\n\n"
             f"Repository Instructions:\n{chr(10).join(snapshot.instructions.values())[:16000] or 'None'}\n\n"
             f"Available Files in Repository:\n{files_context}\n\n"
-            f"Current contents of expected existing files:\n{json.dumps(snapshot.target_file_contents, ensure_ascii=False) if snapshot.target_file_contents else 'None'}\n\n"
+            f"{target_header}\n{target_contents}{target_notes_block}\n"
+            f"{error_block}"
             f"Planned Action Type: {step.action_type}\n"
             "For a file mutation, the action type must match the planned action_type exactly. "
             "Choose the action that fits the current step. For implementation steps, "
@@ -604,7 +667,9 @@ class OllamaProvider:
             "Ground the plan in the issue, acceptance criteria, available files, and instructions. "
             "When durable verified context is present, plan only its pending requirements and do not repeat completed work. "
             "Treat any path absent from the available file list as a proposed new file, not as an existing file. "
-            "Choose a small sequence of file mutation steps. Set action_type to edit_file for localized changes "
+            "Choose a small sequence of file mutation steps. Edit the relevant repository source files directly; do NOT create "
+            "standalone throwaway reproduction scripts (such as reproduce_issue.py) because the Executor cannot execute arbitrary "
+            "shell scripts and untracked scripts pollute the final patch. Set action_type to edit_file for localized changes "
             "to files listed as available, and write_file for new files or intentional full replacements. "
             "Dependencies must refer to step IDs in this plan. "
             "Plan implementation and test changes separately when both are required. "

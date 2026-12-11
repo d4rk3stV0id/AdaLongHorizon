@@ -9,7 +9,7 @@ from typing import Any
 from .executor import Action
 from .errors import RepositoryError
 from .models import ExecutionRecord, PLAN_ACTION_TYPES, ToolResult
-from .tools.repository import RepositoryAdapter
+from .tools.repository import RepositoryAdapter, apply_text_edits
 
 
 class VerificationStatus(StrEnum):
@@ -264,24 +264,5 @@ class Verifier:
 
     @staticmethod
     def _apply_edits(before_content: str, edits: list[dict[str, str]]) -> str:
-        """Independently derive the file contents required by exact edits."""
-        ranges: list[tuple[int, int, str]] = []
-        for index, edit in enumerate(edits):
-            old_text = edit["old_text"]
-            new_text = edit["new_text"]
-            first = before_content.find(old_text)
-            if first < 0:
-                raise ValueError(f"edit {index} old_text was not found")
-            if before_content.find(old_text, first + 1) >= 0:
-                raise ValueError(f"edit {index} old_text was not unique")
-            ranges.append((first, first + len(old_text), new_text))
-
-        ordered_ranges = sorted(ranges, key=lambda item: item[0])
-        for previous, current in zip(ordered_ranges, ordered_ranges[1:]):
-            if current[0] < previous[1]:
-                raise ValueError("edit ranges overlap")
-
-        expected = before_content
-        for start, end, replacement in sorted(ranges, key=lambda item: item[0], reverse=True):
-            expected = expected[:start] + replacement + expected[end:]
-        return expected
+        """Independently derive the file contents required by exact or normalized edits."""
+        return apply_text_edits(before_content, edits)

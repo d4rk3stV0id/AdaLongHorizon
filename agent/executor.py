@@ -7,6 +7,7 @@ The executor does NOT certify completion (SDD §5.3).
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, replace
 from time import perf_counter
 from uuid import uuid4
@@ -18,6 +19,112 @@ from .models import (
     RepositorySnapshot, StepStatus, TaskState, ToolResult,
 )
 from .tools.repository import RepositoryAdapter
+
+
+_EXCERPT_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "where",
+    "should", "must", "not", "are", "was", "were", "has", "have", "had", "can",
+    "will", "def", "class", "return", "self", "none", "true", "false", "import",
+    "file", "edit", "line", "lines", "error", "issue", "fix", "bug", "test",
+    "tests", "step", "expected", "write", "change", "add", "update", "use",
+})
+
+
+def _extract_anchored_excerpt(contents: str, budget: int, query_text: str) -> tuple[str, int, int, int]:
+    """Extract a keyword-anchored contiguous line window within ``budget`` chars."""
+    lines = contents.splitlines(keepends=True)
+    total_lines = len(lines)
+    if total_lines == 0 or budget <= 0:
+        return "", 1, 1, total_lines
+
+    tokens = [
+        tok for tok in dict.fromkeys(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", query_text))
+        if tok.lower() not in _EXCERPT_STOPWORDS
+    ]
+    df: dict[str, int] = {}
+    if tokens:
+        lower_lines = [ln.lower() for ln in lines]
+        for tok in tokens:
+            low = tok.lower()
+            count = sum(1 for ln in lower_lines if low in ln)
+            if count > 0:
+                df[low] = count
+
+    best_idx = 0
+    best_score = 0.0
+    if df:
+        for idx, raw_line in enumerate(lines):
+            low_line = raw_line.lower()
+            score = 0.0
+            for tok in tokens:
+                low = tok.lower()
+                if low in df and low in low_line:
+                    weight = 10.0 / df[low]
+                    if tok in raw_line:
+                        weight *= 2.0
+                    score += weight
+            if score > 0.0 and raw_line.lstrip().startswith(("def ", "class ", "async def ")):
+                score *= 1.25
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+
+    reserve_header = len(f"# [EXCERPT: lines {total_lines}-{total_lines} of {total_lines}; file truncated to fit budget]\n")
+    content_budget = budget - reserve_header
+    if content_budget <= 120:
+        header = f"# [EXCERPT: lines 1-{min(1, total_lines)} of {total_lines}; file truncated to fit budget]\n"
+        body = contents[:max(0, budget - len(header))]
+        end_line = max(1, body.count("\n") + (1 if body and not body.endswith("\n") else 0))
+        return header + body, 1, min(total_lines, end_line), total_lines
+
+    before_budget = int(content_budget * 0.35)
+    after_budget = content_budget - before_budget
+
+    start_idx = best_idx
+    before_used = 0
+    while start_idx > 0 and before_used + len(lines[start_idx - 1]) <= before_budget:
+        start_idx -= 1
+        before_used += len(lines[start_idx])
+
+    end_idx = best_idx
+    after_used = 0
+    while end_idx < total_lines and after_used + len(lines[end_idx]) <= after_budget + (before_budget - before_used):
+        after_used += len(lines[end_idx])
+        end_idx += 1
+
+    # Use any remaining budget to extend earlier context if end_idx hit EOF.
+    total_used = before_used + after_used
+    while start_idx > 0 and total_used + len(lines[start_idx - 1]) <= content_budget:
+        start_idx -= 1
+        total_used += len(lines[start_idx])
+
+    if end_idx <= start_idx:
+        # Single long line exceeded budget; clip safely.
+        header = f"# [EXCERPT: lines {best_idx + 1}-{best_idx + 1} of {total_lines}; file truncated to fit budget]\n"
+        clipped = lines[best_idx][:max(0, budget - len(header))]
+        return header + clipped, best_idx + 1, best_idx + 1, total_lines
+
+    start_line = start_idx + 1
+    end_line = end_idx
+    header = f"# [EXCERPT: lines {start_line}-{end_line} of {total_lines}; file truncated to fit budget]\n"
+    body = "".join(lines[start_idx:end_idx])
+    if len(header) + len(body) > budget:
+        body = body[:max(0, budget - len(header))]
+    return header + body, start_line, end_line, total_lines
+
+
+def _describe_expected_files(repository: RepositoryAdapter, expected_files: list[str]) -> str:
+    """Format expected file paths with on-disk existence status for action error feedback."""
+    if not expected_files:
+        return "none"
+    parts: list[str] = []
+    for path in expected_files[:10]:
+        try:
+            exists = repository._path(path).is_file()
+        except RepositoryError:
+            exists = False
+        parts.append(f"{path} (exists={exists})")
+    return ", ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -130,32 +237,79 @@ class Executor:
         # Budget: LLM call
         state.budget.check("llm")
 
-        # Build bounded context — truncate large inputs
+        # Build bounded context — keep full snapshot file list for provider path scoring
         context = replace(
             snapshot,
-            files=snapshot.files[:100],
+            files=snapshot.files,
             instructions={k: v[:8000] for k, v in list(snapshot.instructions.items())[:8]},
             git_status=snapshot.git_status[:2000],
             baseline_status=snapshot.baseline_status[:2000],
         )
         target_file_contents: dict[str, str] = {}
-        remaining_chars = 8000
+        target_file_notes: dict[str, str] = {}
+        remaining_chars = 32_000
+        query_parts = [state.issue.title, state.issue.description, step.objective, *step.acceptance_checks]
+        for err_key in ("last_action_validation_error", "last_action_error"):
+            err_rec = state.transient.get(err_key)
+            if isinstance(err_rec, dict) and err_rec.get("step_id") in (None, step.step_id):
+                query_parts.append(str(err_rec.get("message") or err_rec.get("error") or ""))
+        query_text = "\n".join(query_parts)
+
+        readable_files: list[tuple[str, str]] = []
         for path in step.expected_files[:10]:
-            if remaining_chars <= 0:
-                break
             try:
                 contents = self.repository.read_file(path)
-            except RepositoryError:
-                # Missing/new files have no current contents to provide.
+                readable_files.append((path, contents))
+            except (RepositoryError, UnicodeError, OSError) as exc:
+                if isinstance(exc, UnicodeError):
+                    target_file_notes[path] = f"unreadable: binary or non-UTF-8 file ({exc})"
+                    continue
+                try:
+                    resolved = self.repository._path(path)
+                except RepositoryError:
+                    target_file_notes[path] = f"unreadable: {exc}"
+                else:
+                    if not resolved.is_file():
+                        target_file_notes[path] = "file does not exist on disk (new file or wrong path)"
+                    elif resolved.stat().st_size > self.repository.max_file_bytes:
+                        target_file_notes[path] = (
+                            f"unreadable: file size {resolved.stat().st_size} bytes exceeds "
+                            f"max_file_bytes ({self.repository.max_file_bytes})"
+                        )
+                    else:
+                        target_file_notes[path] = f"unreadable: {exc}"
+
+        allocated: dict[str, str] = {}
+        pending = sorted(readable_files, key=lambda pair: len(pair[1]))
+        for idx, (path, contents) in enumerate(pending):
+            if remaining_chars <= 0:
+                target_file_notes[path] = f"omitted: target file character budget exhausted ({len(contents)} chars)"
                 continue
-            if len(contents) > remaining_chars:
-                marker = "\n[content truncated for prompt size]"
-                target_file_contents[path] = contents[:max(0, remaining_chars - len(marker))] + marker
-                remaining_chars = 0
-            else:
-                target_file_contents[path] = contents
+            files_left = len(pending) - idx
+            file_budget = remaining_chars if files_left == 1 else max(1, remaining_chars // files_left)
+            file_budget = min(file_budget, remaining_chars)
+            if len(contents) <= file_budget:
+                allocated[path] = contents
                 remaining_chars -= len(contents)
-        context = replace(context, target_file_contents=target_file_contents)
+            else:
+                excerpt, start_line, end_line, total_lines = _extract_anchored_excerpt(
+                    contents, file_budget, query_text,
+                )
+                allocated[path] = excerpt
+                remaining_chars -= len(excerpt)
+                target_file_notes[path] = (
+                    f"excerpt (lines {start_line}-{end_line} of {total_lines}; "
+                    f"truncated from {len(contents)} to {len(excerpt)} chars)"
+                )
+
+        for path, _ in readable_files:
+            if path in allocated:
+                target_file_contents[path] = allocated[path]
+        context = replace(
+            context,
+            target_file_contents=target_file_contents,
+            target_file_notes=target_file_notes,
+        )
         issue = replace(
             state.issue,
             title=state.issue.title[:500],
@@ -164,7 +318,7 @@ class Executor:
         )
 
         # Token estimate
-        estimate = len(repr((issue, step, context.files, context.instructions,
+        estimate = len(repr((issue, step, context.files[:100], context.instructions,
                              context.target_file_contents))) // 4
         estimate = max(1, estimate)
         state.budget.check("tokens", estimate)
@@ -259,10 +413,14 @@ class Executor:
                 "local_duration_ms": round((perf_counter() - invocation_started) * 1000, 3),
                 "local_duration_source": "locally_measured"})
             state.budget.record_estimated_tokens(output_estimate)
+        expected_files_desc = _describe_expected_files(self.repository, step.expected_files)
         try:
             action = Action.validate(action_value)
         except ActionValidationError as exc:
-            failure = ActionValidationError(str(exc), step_id=step.step_id)
+            failure = ActionValidationError(
+                f"{exc}; expected action_type='{step.action_type}', expected_files=[{expected_files_desc}]",
+                step_id=step.step_id,
+            )
             state.transient.setdefault("action_validation_failures", []).append({
                 "step_id": step.step_id,
                 "error": str(failure),
@@ -276,7 +434,8 @@ class Executor:
             raise failure from exc
         if action.type != "finish" and action.type != step.action_type:
             failure = ActionValidationError(
-                f"action type '{action.type}' does not match planned action_type '{step.action_type}'",
+                f"action type '{action.type}' does not match planned action_type '{step.action_type}'; "
+                f"expected action_type='{step.action_type}', expected_files=[{expected_files_desc}]",
                 step_id=step.step_id,
             )
             state.transient.setdefault("action_validation_failures", []).append({
@@ -286,6 +445,7 @@ class Executor:
                 "step_id": step.step_id, "error": str(failure), "action_type": action.type,
             })
             raise failure
+        state.transient.pop("last_action_validation_error", None)
         state.transient["last_action"] = asdict(action)
         state.transient.setdefault("generated_actions", []).append(asdict(action))
 
@@ -345,8 +505,16 @@ class Executor:
             step.status = StepStatus.COMPLETED
             step.evidence_refs.append(f"{action.type}:{action.path}")
             state.completed_steps.append(step.step_id)
+            state.transient.pop("last_action_error", None)
+            state.transient.pop("last_action_validation_error", None)
         else:
             step.status = StepStatus.FAILED
+            state.transient["last_action_error"] = {
+                "step_id": step.step_id,
+                "operation": action.type,
+                "path": action.path,
+                "error": result.stderr or f"step acceptance check failed for {action.path}",
+            }
 
         state.transient["last_step"] = step.step_id
         return True

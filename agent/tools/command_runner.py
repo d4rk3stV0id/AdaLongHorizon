@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -19,7 +20,8 @@ class CommandRunner:
         self.timeout = timeout
 
     def run(self, args: list[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-        if not args or args[0] not in self.ALLOWED:
+        is_python = bool(args) and (args[0] in {"python", "py"} or args[0] == sys.executable)
+        if not args or (args[0] not in self.ALLOWED and not is_python):
             raise RepositoryError("command is not allowlisted")
         if any("\x00" in item for item in args):
             raise RepositoryError("invalid command argument")
@@ -30,12 +32,13 @@ class CommandRunner:
             ["rev-parse", "HEAD"],
         ):
             raise RepositoryError("only fixed read-only Git inspection commands are permitted")
-        if args[0] in {"python", "py"} and args[1:] not in (["-m", "pytest"], ["-m", "pytest", "-q"]):
+        if is_python and args[1:] not in (["-m", "pytest"], ["-m", "pytest", "-q"]):
             raise RepositoryError("Python may only be used to invoke pytest")
         if args[0] == "pytest" and any(arg not in {"-q", "-v"} for arg in args[1:]):
             raise RepositoryError("only basic pytest verbosity flags are permitted")
+        exec_args = ["git", "-c", "core.longpaths=true", *args[1:]] if args[0] == "git" else args
         try:
-            return subprocess.run(args, cwd=self.workspace, stdin=subprocess.DEVNULL,
+            return subprocess.run(exec_args, cwd=self.workspace, stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True,
                                   timeout=timeout or self.timeout, check=False, shell=False)
         except subprocess.TimeoutExpired as exc:
@@ -52,7 +55,7 @@ class CommandRunner:
         temporary_parent = ensure_artifact_dir("runtime", "temporary_workspaces")
         with tempfile.TemporaryDirectory(prefix="ada-git-diff-", dir=temporary_parent) as temporary:
             object_path_result = subprocess.run(
-                ["git", "rev-parse", "--git-path", "objects"], cwd=self.workspace,
+                ["git", "-c", "core.longpaths=true", "rev-parse", "--git-path", "objects"], cwd=self.workspace,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
                 check=False, shell=False,
             )
@@ -70,7 +73,7 @@ class CommandRunner:
 
             def run_git(args: list[str]) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
-                    ["git", *args], cwd=self.workspace, env=env,
+                    ["git", "-c", "core.longpaths=true", *args], cwd=self.workspace, env=env,
                     stdin=subprocess.DEVNULL, capture_output=True, text=True,
                     check=False, shell=False,
                 )

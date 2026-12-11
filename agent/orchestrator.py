@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
+import sys
 from time import perf_counter
 from uuid import uuid4
 
@@ -65,7 +66,10 @@ class Orchestrator:
     def __init__(self, config: AgentConfig, provider=None):
         self.config = config
         self.repository = RepositoryAdapter(
-            config.workspace, timeout=config.command_timeout_seconds,
+            config.workspace,
+            max_file_bytes=config.max_file_bytes,
+            max_snapshot_files=config.max_snapshot_files,
+            timeout=config.command_timeout_seconds,
         )
         state_dir = Path(config.workspace) / config.state_dir
         self.store = StateStore(state_dir)
@@ -291,8 +295,11 @@ class Orchestrator:
                 round_number=round_id, context_mode=self.config.context_mode,
             )
             state.transient["round_index"] = round_id
-            replanning = ReplanningController(self.config, self.verifier, state=state)
+            replanning = ReplanningController(
+                self.config, self.verifier, state=state, contract=contract, snapshot=snapshot,
+            )
             while executor.eligible_step(state):
+                active_step = executor.eligible_step(state)
                 before_records = len(obs.execution_records)
                 try:
                     executed = executor.execute_next(state, snapshot, obs)
@@ -300,6 +307,7 @@ class Orchestrator:
                 except ActionValidationError as exc:
                     executed = False
                     error = exc
+                    state.transient.pop("last_action_error", None)
                     state.transient["last_action_validation_error"] = {
                         "step_id": exc.step_id,
                         "message": str(exc),
@@ -307,9 +315,16 @@ class Orchestrator:
                 except Exception as exc:
                     executed = False
                     error = exc
+                    state.transient["last_action_error"] = {
+                        "step_id": active_step.step_id if active_step else None,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
                 record = obs.execution_records[-1] if len(obs.execution_records) > before_records else None
                 assessment = self.verifier.assess_execution_record(self.repository, record) if record else None
-                outcome = replanning.classify(record, assessment, error)
+                outcome = replanning.classify(
+                    record, assessment, error,
+                    step_id=active_step.step_id if active_step else None,
+                )
                 if isinstance(error, BudgetExceeded):
                     raise error
                 decision = replanning.decide(outcome, assessment)
@@ -332,7 +347,8 @@ class Orchestrator:
                 if decision == ReplanDecisionKind.RETRY:
                     if record is not None:
                         record.active = False
-                    step = next((item for item in state.plan.steps if item.step_id == outcome.step_id), None)
+                    retry_step_id = outcome.step_id or (active_step.step_id if active_step else None)
+                    step = next((item for item in state.plan.steps if item.step_id == retry_step_id), None)
                     if step is not None:
                         step.status = StepStatus.PENDING
                     continue
@@ -347,7 +363,9 @@ class Orchestrator:
                             state.issue, replan_snapshot, state, state.budget,
                             replanning.context(state, contract, replan_snapshot),
                         )
-                        errors = replanning.validate_candidate(candidate, state, contract, replan_snapshot)
+                        errors = replanning.validate_candidate(
+                            candidate, state, contract, replan_snapshot, outcome=outcome,
+                        )
                     except Exception as exc:
                         candidate, errors = None, [f"revision proposal failed: {type(exc).__name__}: {exc}"]
                     finally:
@@ -375,6 +393,8 @@ class Orchestrator:
                         if record is not None:
                             record.active = False
                         state.plan = candidate
+                        state.transient.pop("last_action_error", None)
+                        state.transient.pop("last_action_validation_error", None)
                         state.transient["replan_history"] = [asdict(item) for item in replanning.history]
                         checkpoint_runtime(
                             self.store, state, recovery_id, self.repository.checkpoint(), journal.sequence,
@@ -400,7 +420,7 @@ class Orchestrator:
             # --- VERIFYING ---
             state.transition(Lifecycle.VERIFYING)
             verification_started = perf_counter()
-            test_command = snapshot.test_command or ["pytest", "-q"]
+            test_command = snapshot.test_command or [sys.executable, "-m", "pytest", "-q"]
             state.budget.record("tool")
             test_result = self.repository.run_command(test_command, timeout=state.budget.command_timeout_seconds)
             obs.results.append(test_result)

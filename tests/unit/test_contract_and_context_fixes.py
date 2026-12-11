@@ -1,0 +1,601 @@
+"""Offline unit tests covering all 6 V2 Bundle 1 surgical fixes."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+
+from agent.benchmarks import swebench
+from agent.errors import ActionValidationError, LLMConnectionError, RepositoryError
+from agent.executor import Executor
+from agent.llm.base import LLMResponse
+from agent.llm.gemini import GeminiProvider
+from agent.llm.ollama import ACTION_RESPONSE_SCHEMA, OllamaProvider, action_response_schema
+from agent.manager import BoundedExecutionContract
+from agent.models import (
+    AgentConfig,
+    BudgetLedger,
+    ExecutionOutcomeKind,
+    ExecutionRecord,
+    InvalidationReason,
+    IssueSpec,
+    Lifecycle,
+    ObservationBundle,
+    Plan,
+    PlanStep,
+    RepositorySnapshot,
+    StepStatus,
+    TaskState,
+    ToolResult,
+)
+from agent.orchestrator import Orchestrator
+from agent.planner import Planner
+from agent.replanning import ReplanDecisionKind, ReplanningController
+from agent.tools.command_runner import CommandRunner
+from agent.tools.repository import RepositoryAdapter
+from agent.verifier import Verifier
+
+
+# ---------------------------------------------------------------------------
+# 1. Dynamic Executor Schema Pinning
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("action_type", "expected_required"),
+    [
+        ("edit_file", ["type", "path", "edits"]),
+        ("write_file", ["type", "path", "content"]),
+        ("finish", ["type", "message"]),
+    ],
+)
+def test_action_response_schema_narrows_to_single_action_type(action_type: str, expected_required: list[str]):
+    schema = action_response_schema(action_type)
+    assert "anyOf" not in schema
+    assert schema["properties"]["type"]["enum"] == [action_type]
+    assert schema["required"] == expected_required
+    assert schema["additionalProperties"] is False
+
+
+def test_action_response_schema_default_and_invalid_type():
+    full = action_response_schema(None)
+    assert full == ACTION_RESPONSE_SCHEMA
+    assert full is not ACTION_RESPONSE_SCHEMA
+    assert len(full["anyOf"]) == 3
+    with pytest.raises(ValueError, match="unsupported expected_action_type"):
+        action_response_schema("delete_file")
+
+
+@pytest.mark.parametrize("action_type", ["edit_file", "write_file", "finish"])
+def test_gemini_propose_action_uses_narrowed_sanitized_schema_without_max_output_tokens(action_type: str):
+    class FakeModels:
+        def __init__(self):
+            self.calls = []
+
+        def generate_content(self, **kwargs):
+            self.calls.append(kwargs)
+            return SimpleNamespace(
+                text='{"type":"finish","message":"ok"}',
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=5,
+                    candidates_token_count=2,
+                    thoughts_token_count=3,
+                    total_token_count=10,
+                ),
+                model_version="gemini-3.8-flash",
+            )
+
+    client = SimpleNamespace(models=FakeModels())
+    provider = GeminiProvider(client=client, thinking_level="medium")
+    issue = IssueSpec("Fix bug", "Fix bug in module")
+    step = PlanStep("step-1", "Modify module", expected_files=["src/mod.py"], action_type=action_type)
+    snapshot = RepositorySnapshot(".", ["src/mod.py"], {}, "clean", None, "clean", None)
+
+    provider.propose_action(issue, step, snapshot, TaskState(issue))
+
+    config = client.models.calls[0]["config"]
+    assert "max_output_tokens" not in config
+    schema = config["response_schema"]
+    assert schema["properties"]["type"]["enum"] == [action_type]
+    assert "anyOf" not in schema
+    assert "additionalProperties" not in schema
+    if action_type == "edit_file":
+        assert "additionalProperties" not in schema["properties"]["edits"]["items"]
+
+
+def test_executor_action_validation_error_includes_expected_type_and_file_existence(tmp_path: Path):
+    (tmp_path / "existing.py").write_text("x = 1\n", encoding="utf-8")
+    repo = RepositoryAdapter(tmp_path)
+    issue = IssueSpec("Edit", "Update existing file")
+    step = PlanStep(
+        "step-1",
+        "Edit existing file",
+        expected_files=["existing.py", "missing.py"],
+        action_type="edit_file",
+    )
+    state = TaskState(issue, plan=Plan(issue.issue_id, [step]))
+
+    class WrongActionProvider:
+        def propose_action(self, *args):
+            return {"type": "write_file", "path": "existing.py", "content": "x = 2\n"}
+
+    with pytest.raises(ActionValidationError) as raised:
+        Executor(repo, WrongActionProvider()).execute_next(
+            state, repo.inspect(), ObservationBundle(state.task_id),
+        )
+
+    msg = str(raised.value)
+    assert "expected action_type='edit_file'" in msg
+    assert "existing.py (exists=True)" in msg
+    assert "missing.py (exists=False)" in msg
+
+
+# ---------------------------------------------------------------------------
+# 2. Full-Repo Path Visibility Before Scoring
+# ---------------------------------------------------------------------------
+
+
+def test_snapshot_defaults_and_py_prioritization_and_cache_dirs(tmp_path: Path):
+    assert AgentConfig(workspace=str(tmp_path)).max_snapshot_files == 2500
+    assert RepositoryAdapter(tmp_path).max_snapshot_files == 2500
+
+    for idx in range(8):
+        (tmp_path / f"asset_{idx:02}.json").write_text("{}", encoding="utf-8")
+    for idx in range(3):
+        (tmp_path / f"mod_{idx}.py").write_text("x = 1\n", encoding="utf-8")
+    for ignored in (".tox", ".eggs", ".mypy_cache", ".ruff_cache"):
+        (tmp_path / ignored).mkdir()
+        (tmp_path / ignored / "junk.py").write_text("junk = True\n", encoding="utf-8")
+
+    repo = RepositoryAdapter(tmp_path, max_snapshot_files=5)
+    snapshot = repo.inspect()
+    assert len(snapshot.files) == 5
+    assert snapshot.files[:3] == ["mod_0.py", "mod_1.py", "mod_2.py"]
+    assert not any(
+        any(part in {".tox", ".eggs", ".mypy_cache", ".ruff_cache"} for part in Path(p).parts)
+        for p in snapshot.files
+    )
+
+
+def test_planner_and_executor_preserve_full_file_list_for_scoring_past_100(tmp_path: Path):
+    target_path = "pkg/deep/special_target.py"
+    files = [f"docs/filler_{idx:03}.txt" for idx in range(220)] + [target_path] + [
+        f"docs/tail_{idx:02}.txt" for idx in range(25)
+    ]
+    issue = IssueSpec("Fix special_target", "Fix bug in pkg/deep/special_target.py")
+    snapshot = RepositorySnapshot(str(tmp_path), files, {}, "clean", None, "clean", None)
+    state = TaskState(issue, budget=BudgetLedger(max_token_estimate=200_000))
+
+    seen_plan_files: list[str] = []
+    seen_action_files: list[str] = []
+
+    class CaptureProvider:
+        def propose_plan(self, issue_arg, snap_arg, state_arg, budget_arg, schema_arg):
+            seen_plan_files.extend(snap_arg.files)
+            return {
+                "steps": [{
+                    "step_id": "s1",
+                    "objective": "Edit pkg/deep/special_target.py",
+                    "dependencies": [],
+                    "expected_files": [target_path],
+                    "action_type": "edit_file",
+                    "acceptance_checks": ["file updated"],
+                    "risk_level": "low",
+                    "estimated_cost": 1,
+                }],
+            }
+
+        def propose_action(self, issue_arg, step_arg, snap_arg, state_arg):
+            seen_action_files.extend(snap_arg.files)
+            return {"type": "finish", "message": "done"}
+
+    plan = Planner(CaptureProvider(), context_mode="compact").create_plan(issue, snapshot, state)
+    assert len(seen_plan_files) == len(files)
+    assert target_path in seen_plan_files
+
+    state.plan = plan
+    repo = RepositoryAdapter(tmp_path)
+    Executor(repo, CaptureProvider(), context_mode="compact").execute_next(
+        state, snapshot, ObservationBundle(state.task_id),
+    )
+    assert len(seen_action_files) == len(files)
+    assert target_path in seen_action_files
+
+    plan_msgs = OllamaProvider.build_plan_messages(issue, snapshot, state, state.budget)
+    action_msgs = OllamaProvider.build_action_messages(issue, plan.steps[0], snapshot, state)
+    assert target_path in plan_msgs[1]["content"]
+    assert target_path in action_msgs[1]["content"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Larger, Honest, Windowed File Context & Adaptive Tier-0 Invariance
+# ---------------------------------------------------------------------------
+
+
+def test_large_file_reading_windowed_excerpt_and_honest_headers(tmp_path: Path):
+    assert AgentConfig(workspace=str(tmp_path)).max_file_bytes == 500_000
+    assert RepositoryAdapter(tmp_path).max_file_bytes == 500_000
+
+    # >100 KB file can be read by default RepositoryAdapter
+    large_ok = tmp_path / "over_100k.py"
+    large_ok.write_text("# header\n" + ("x = 1\n" * 25_000), encoding="utf-8")
+    repo = RepositoryAdapter(tmp_path)
+    assert len(repo.read_file("over_100k.py")) > 100_000
+
+    # ~20 KB file fits within the 32,000-char executor budget without truncation
+    medium_file = tmp_path / "medium.py"
+    medium_content = "".join(f"line_{i} = {i}\n" for i in range(1_000))  # ~15 KB
+    assert 8_000 < len(medium_content) < 32_000
+    medium_file.write_text(medium_content, encoding="utf-8")
+
+    issue_med = IssueSpec("Medium edit", "Update medium.py")
+    step_med = PlanStep("s1", "Edit medium.py", expected_files=["medium.py"], action_type="edit_file")
+    state_med = TaskState(issue_med, plan=Plan(issue_med.issue_id, [step_med]), budget=BudgetLedger(max_token_estimate=200_000))
+    captured_med: list[RepositorySnapshot] = []
+
+    class CaptureActionProvider:
+        def propose_action(self, issue_arg, step_arg, snap_arg, state_arg):
+            captured_med.append(snap_arg)
+            return {"type": "finish", "message": "done"}
+
+    Executor(repo, CaptureActionProvider()).execute_next(
+        state_med, repo.inspect(), ObservationBundle(state_med.task_id),
+    )
+    assert captured_med[0].target_file_contents["medium.py"] == medium_content
+    assert captured_med[0].target_file_notes == {}
+
+    # ~60 KB file exceeds 32,000-char budget: anchored excerpt around target symbol
+    lines = [f"# filler line {i:04d} padding padding padding padding\n" for i in range(1, 1201)]
+    lines[799] = "def frobnicate_widget_value(item):\n"
+    lines[800] = "    return item * 42\n"
+    huge_file = tmp_path / "huge.py"
+    huge_file.write_text("".join(lines), encoding="utf-8")
+
+    # Binary and >500 KB files produce explicit target_file_notes
+    (tmp_path / "binary.bin").write_bytes(b"\xff\xfe\x00\x80")
+    (tmp_path / "too_big.py").write_bytes(b"a" * 510_000)
+
+    issue_huge = IssueSpec("Fix frobnicate_widget_value", "Bug inside frobnicate_widget_value")
+    step_huge = PlanStep(
+        "s1",
+        "Fix frobnicate_widget_value",
+        expected_files=["huge.py", "missing.py", "binary.bin", "too_big.py"],
+        action_type="edit_file",
+    )
+    state_huge = TaskState(
+        issue_huge,
+        plan=Plan(issue_huge.issue_id, [step_huge]),
+        budget=BudgetLedger(max_token_estimate=200_000),
+    )
+    captured_huge: list[RepositorySnapshot] = []
+
+    class CaptureHugeProvider:
+        def propose_action(self, issue_arg, step_arg, snap_arg, state_arg):
+            captured_huge.append(snap_arg)
+            return {"type": "finish", "message": "done"}
+
+    Executor(repo, CaptureHugeProvider()).execute_next(
+        state_huge, repo.inspect(), ObservationBundle(state_huge.task_id),
+    )
+    snap_huge = captured_huge[0]
+    excerpt = snap_huge.target_file_contents["huge.py"]
+    assert excerpt.startswith("# [EXCERPT: lines ")
+    assert "; file truncated to fit budget]" in excerpt
+    assert "def frobnicate_widget_value(item):" in excerpt
+    assert "excerpt (" in snap_huge.target_file_notes["huge.py"]
+    assert "does not exist" in snap_huge.target_file_notes["missing.py"]
+    assert "binary or non-UTF-8" in snap_huge.target_file_notes["binary.bin"]
+    assert "exceeds max_file_bytes" in snap_huge.target_file_notes["too_big.py"]
+
+    for mode in ("baseline", "compact"):
+        state_huge.transient["context_mode"] = mode
+        rendered = OllamaProvider.build_action_messages(issue_huge, step_huge, snap_huge, state_huge)[1]["content"]
+        assert "preserved in full" not in rendered
+        assert "partial excerpts or missing/unreadable targets noted below" in rendered
+        assert "Target File Status:" in rendered
+
+    state_med.transient["context_mode"] = "compact"
+    rendered_full = OllamaProvider.build_action_messages(issue_med, step_med, captured_med[0], state_med)[1]["content"]
+    assert "preserved in full" not in rendered_full
+    assert "(full contents):" in rendered_full
+
+
+def test_adaptive_tier_zero_matches_compact_identically():
+    issue = IssueSpec("Parser bug", "Fix bug in src/parser.py", ["tests pass"])
+    snapshot = RepositorySnapshot(
+        ".",
+        ["src/parser.py", "tests/test_parser.py"],
+        {"AGENTS.md": "Run tests."},
+        "clean",
+        None,
+        "clean",
+        ["python", "-m", "pytest", "-q"],
+        {"src/parser.py": "def parse(x):\n    return x\n"},
+    )
+    step = PlanStep("s1", "Edit src/parser.py", expected_files=["src/parser.py"], action_type="edit_file")
+
+    compact_state = TaskState(issue)
+    compact_state.transient["context_mode"] = "compact"
+    adaptive_state = TaskState(issue)
+    adaptive_state.transient["context_mode"] = "adaptive"
+    adaptive_state.transient["adaptive_tier"] = 0
+
+    assert OllamaProvider.build_plan_messages(issue, snapshot, compact_state, compact_state.budget) == (
+        OllamaProvider.build_plan_messages(issue, snapshot, adaptive_state, adaptive_state.budget)
+    )
+    assert OllamaProvider.build_action_messages(issue, step, snapshot, compact_state) == (
+        OllamaProvider.build_action_messages(issue, step, snapshot, adaptive_state)
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Error-Aware In-Stage Retries & Replanning Fixes
+# ---------------------------------------------------------------------------
+
+
+def test_replanning_classification_seen_registration_and_503_exemption(tmp_path: Path):
+    repo = RepositoryAdapter(tmp_path)
+    verifier = Verifier()
+    config = AgentConfig(workspace=str(tmp_path))
+    contract = BoundedExecutionContract("t1", 1, "issue", "fix bug", ["R1"], ["passes"], [], [])
+    plan = Plan("issue", [PlanStep("s1", "Edit target.py", expected_files=["target.py"], action_type="edit_file")])
+    state = TaskState(IssueSpec("Fix", "Fix", issue_id="issue"), plan=plan)
+    snapshot = repo.inspect()
+
+    controller = ReplanningController(config, verifier, state=state, contract=contract, snapshot=snapshot)
+
+    # Plan v1 is registered in _seen upon initialization, so identical candidate on Replan #1 is rejected
+    identical = Plan("issue", [PlanStep("s1", "Edit target.py", expected_files=["target.py"], action_type="edit_file")])
+    errors = controller.validate_candidate(identical, state, contract, snapshot)
+    assert "candidate repeats an equivalent strategy in an unchanged environment" in errors
+
+    # Retryable single-step failures
+    not_found_rec = ExecutionRecord(
+        "s1", ["target.py"], {"type": "edit_file", "path": "target.py"}, None,
+        ToolResult("edit_file", False, stderr="edit 0 old_text was not found in target file"),
+    )
+    multi_match_rec = ExecutionRecord(
+        "s1", ["target.py"], {"type": "edit_file", "path": "target.py"}, None,
+        ToolResult("edit_file", False, stderr="edit 0 old_text was found multiple times (2 matches) at lines 1, 5"),
+    )
+    for rec in (not_found_rec, multi_match_rec):
+        outcome = controller.classify(rec)
+        assert outcome.retryable is True
+        assert controller.decide(outcome, None) == ReplanDecisionKind.RETRY
+
+    val_err = ActionValidationError("bad shape", step_id="s1")
+    val_outcome = controller.classify(None, None, val_err)
+    assert val_outcome.retryable is True
+    assert controller.decide(val_outcome, None) == ReplanDecisionKind.RETRY
+
+    # Transient LLMConnectionError (HTTP 503) is retryable and exempt from duplicate-plan rejection
+    err_503 = LLMConnectionError("Gemini API transient API error (HTTP 503) after 6 attempts")
+    outcome_503 = controller.classify(None, None, err_503, step_id="s2")
+    assert outcome_503.kind == ExecutionOutcomeKind.RECOVERABLE_FAILURE
+    assert outcome_503.reason == InvalidationReason.TRANSIENT_PROVIDER
+    assert outcome_503.retryable is True
+    assert controller.decide(outcome_503, None) == ReplanDecisionKind.RETRY
+    assert controller.decide(outcome_503, None) == ReplanDecisionKind.REPLAN
+    assert controller.validate_candidate(identical, state, contract, snapshot, outcome=outcome_503) == []
+
+
+def test_orchestrator_injects_prior_edit_error_into_retry_and_recovers_without_replan(git_repo: Path):
+    (git_repo / "src").mkdir()
+    (git_repo / "tests").mkdir()
+    (git_repo / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (git_repo / "tests" / "test_app.py").write_text(
+        "from src.app import add\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8",
+    )
+    (git_repo / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\ntestpaths=['tests']\npythonpath=['.']\n", encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+    seen_prompts: list[str] = []
+
+    class RetryAwareProvider:
+        def __init__(self):
+            self.plan_calls = 0
+            self.action_calls = 0
+
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            self.plan_calls += 1
+            return {
+                "steps": [{
+                    "step_id": "fix-add",
+                    "objective": "Fix add() in src/app.py",
+                    "dependencies": [],
+                    "expected_files": ["src/app.py"],
+                    "action_type": "edit_file",
+                    "acceptance_checks": ["src/app.py updated"],
+                    "risk_level": "low",
+                    "estimated_cost": 1,
+                }],
+            }
+
+        def propose_action(self, issue, step, snapshot, state):
+            self.action_calls += 1
+            prompt = OllamaProvider.build_action_messages(issue, step, snapshot, state)[1]["content"]
+            seen_prompts.append(prompt)
+            if self.action_calls == 1:
+                return {
+                    "type": "edit_file",
+                    "path": "src/app.py",
+                    "edits": [{"old_text": "return a * b", "new_text": "return a + b"}],
+                }
+            return {
+                "type": "edit_file",
+                "path": "src/app.py",
+                "edits": [{"old_text": "return a - b", "new_text": "return a + b"}],
+            }
+
+    provider = RetryAwareProvider()
+    orchestrator = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama"), provider)
+    progress, rounds = orchestrator.run_persistent(IssueSpec("Fix add", "add(2, 3) should return 5", ["tests pass"]))
+
+    assert rounds[0][0].status == Lifecycle.COMPLETED
+    assert progress.requirements[0].status.value == "completed"
+    assert provider.plan_calls == 1
+    assert provider.action_calls == 2
+    assert "Previous Attempt Error" not in seen_prompts[0]
+    assert "Previous Attempt Error (fix this in your next action):" in seen_prompts[1]
+    assert "old_text was not found" in seen_prompts[1]
+
+
+# ---------------------------------------------------------------------------
+# 5. Resilient edit_file & Planner Prompt Hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_edit_file_preserves_crlf_and_lf_and_verifier_accepts(git_repo: Path):
+    crlf_path = git_repo / "crlf.py"
+    crlf_path.write_bytes(b"def f():\r\n    return 1\r\n")
+    lf_path = git_repo / "lf.py"
+    lf_path.write_bytes(b"def g():\n    return 1\n")
+
+    repo = RepositoryAdapter(git_repo)
+    before_crlf = repo.read_file("crlf.py")
+    res_crlf = repo.edit_file("crlf.py", [{"old_text": "def f():\n    return 1", "new_text": "def f():\n    return 2"}])
+    assert res_crlf.success
+    assert crlf_path.read_bytes() == b"def f():\r\n    return 2\r\n"
+
+    record = ExecutionRecord(
+        "s1", ["crlf.py"],
+        {"type": "edit_file", "path": "crlf.py", "edits": [{"old_text": "def f():\n    return 1", "new_text": "def f():\n    return 2"}]},
+        before_crlf, res_crlf,
+    )
+    verification = Verifier().verify(repo, [record], ToolResult("run_command", True, exit_code=0))
+    assert verification.verified is True
+
+    res_lf = repo.edit_file("lf.py", [{"old_text": "return 1", "new_text": "return 2"}])
+    assert res_lf.success
+    assert lf_path.read_bytes() == b"def g():\n    return 2\n"
+
+
+def test_edit_file_reports_exact_1_based_line_numbers_on_multi_match(git_repo: Path):
+    target = git_repo / "multi.py"
+    target.write_text("alpha\ntarget_line\nbeta\ngamma\ntarget_line\ndelta\nepsilon\ntarget_line\n", encoding="utf-8")
+    repo = RepositoryAdapter(git_repo)
+
+    res = repo.edit_file("multi.py", [{"old_text": "target_line", "new_text": "updated"}])
+    assert not res.success
+    assert "3 matches" in res.stderr
+    assert "lines 2, 5, 8" in res.stderr
+
+
+def test_edit_file_trailing_whitespace_fallback_only_when_unique(git_repo: Path):
+    unique = git_repo / "ws_unique.py"
+    unique.write_text("def foo():   \n    x = 1  \n    return x\n", encoding="utf-8")
+    ambiguous = git_repo / "ws_multi.py"
+    ambiguous.write_text("    x = 1  \nother\n    x = 1   \n", encoding="utf-8")
+
+    repo = RepositoryAdapter(git_repo)
+    res_ok = repo.edit_file("ws_unique.py", [{"old_text": "def foo():\n    x = 1", "new_text": "def foo():\n    x = 2"}])
+    assert res_ok.success
+    assert unique.read_text(encoding="utf-8") == "def foo():\n    x = 2\n    return x\n"
+
+    before_ambiguous = ambiguous.read_text(encoding="utf-8")
+    res_ambig = repo.edit_file("ws_multi.py", [{"old_text": "    x = 1", "new_text": "    x = 2"}])
+    assert not res_ambig.success
+    assert "lines 1, 3" in res_ambig.stderr
+    assert ambiguous.read_text(encoding="utf-8") == before_ambiguous
+
+    res_none = repo.edit_file("ws_unique.py", [{"old_text": "does_not_exist_anywhere", "new_text": "z"}])
+    assert not res_none.success
+    assert "not found" in res_none.stderr
+
+
+def test_planner_prompts_forbid_throwaway_reproduction_scripts():
+    issue = IssueSpec("Fix bug", "Fix bug in pkg/core.py")
+    snapshot = RepositorySnapshot(".", ["pkg/core.py"], {}, "clean", None, "clean", None)
+    for mode in ("baseline", "compact"):
+        state = TaskState(issue)
+        state.transient["context_mode"] = mode
+        prompt = OllamaProvider.build_plan_messages(issue, snapshot, state, state.budget)[1]["content"]
+        assert "reproduce_issue.py" in prompt
+        assert "do NOT create" in prompt
+
+
+# ---------------------------------------------------------------------------
+# 6. Windows Host Infra Hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_command_runner_allowlists_sys_executable_pytest_and_longpaths_git(git_repo: Path):
+    runner = CommandRunner(git_repo)
+    with mock.patch("agent.tools.command_runner.subprocess.run") as fake_run:
+        fake_run.return_value = subprocess.CompletedProcess([], 0, "", "")
+        runner.run([sys.executable, "-m", "pytest", "-q"])
+        assert fake_run.call_args.args[0] == [sys.executable, "-m", "pytest", "-q"]
+
+        runner.run([sys.executable, "-m", "pytest"])
+        assert fake_run.call_args.args[0] == [sys.executable, "-m", "pytest"]
+
+        runner.run(["git", "status", "--short", "--branch"])
+        assert fake_run.call_args.args[0][:3] == ["git", "-c", "core.longpaths=true"]
+
+    with pytest.raises(RepositoryError, match="only be used to invoke pytest"):
+        runner.run([sys.executable, "-c", "print(1)"])
+
+
+def test_orchestrator_fallback_test_command_uses_sys_executable(git_repo: Path):
+    (git_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+    class SingleWriteProvider:
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            return {
+                "steps": [{
+                    "step_id": "s1",
+                    "objective": "Update app.py",
+                    "dependencies": [],
+                    "expected_files": ["app.py"],
+                    "action_type": "write_file",
+                    "acceptance_checks": ["written"],
+                    "risk_level": "low",
+                    "estimated_cost": 1,
+                }],
+            }
+
+        def propose_action(self, issue, step, snapshot, state):
+            return {"type": "write_file", "path": "app.py", "content": "x = 2\n"}
+
+    orchestrator = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama"), SingleWriteProvider())
+    seen_commands: list[list[str]] = []
+
+    def fake_run_command(args, timeout=None):
+        seen_commands.append(list(args))
+        return ToolResult("run_command", True, exit_code=0)
+
+    orchestrator.repository.run_command = fake_run_command
+    orchestrator.run_persistent(IssueSpec("Update", "Update app.py", ["updated"]))
+    assert [sys.executable, "-m", "pytest", "-q"] in seen_commands
+
+
+def test_swebench_git_invocations_pass_core_longpaths_true(tmp_path: Path, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_subprocess_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "a" * 40 + "\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(swebench.subprocess, "run", fake_subprocess_run)
+    task = swebench.SWEbenchTask("sample__repo-123", "sample/repo", "a" * 40, "Fix bug")
+    with swebench.IsolatedSWEbenchWorkspace(task, parent=tmp_path):
+        pass
+
+    clone_cmd = next(cmd for cmd in calls if "clone" in cmd)
+    assert clone_cmd[:3] == ["git", "-c", "core.longpaths=true"]
+    assert "-c" in clone_cmd and "core.longpaths=true" in clone_cmd[3:]
+    for cmd in calls:
+        assert cmd[:3] == ["git", "-c", "core.longpaths=true"]

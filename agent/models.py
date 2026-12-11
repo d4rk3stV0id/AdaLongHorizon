@@ -580,6 +580,7 @@ class RepositorySnapshot:
     baseline_status: str
     test_command: list[str] | None
     target_file_contents: dict[str, str] = field(default_factory=dict)
+    target_file_notes: dict[str, str] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -590,8 +591,8 @@ class RepositorySnapshot:
 class AgentConfig:
     workspace: str
     state_dir: str = field(default_factory=default_state_dir)
-    max_file_bytes: int = 100_000
-    max_snapshot_files: int = 500
+    max_file_bytes: int = 500_000
+    max_snapshot_files: int = 2500
     command_timeout_seconds: float = 30.0
     provider: str = "deterministic"
     ollama_host: str = "http://localhost:11434"

@@ -88,10 +88,10 @@ def test_action_schema_is_passed_to_gemini_structured_output():
     snapshot = RepositorySnapshot(".", [], {}, "clean", None, "clean", None)
     provider.propose_action(issue, step, snapshot, TaskState(issue))
     schema = client.models.calls[0]["config"]["response_schema"]
-    assert schema["required"] == ["type"]
-    assert schema["properties"]["type"]["enum"] == ["write_file", "edit_file", "finish"]
-    assert len(schema["anyOf"]) == 3
-    assert all("additionalProperties" not in branch for branch in schema["anyOf"])
+    assert schema["required"] == ["type", "path", "content"]
+    assert schema["properties"]["type"]["enum"] == ["write_file"]
+    assert "anyOf" not in schema
+    assert "additionalProperties" not in schema
 
 
 def test_response_schema_strips_unsupported_additional_properties_recursively():

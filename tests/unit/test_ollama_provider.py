@@ -7,7 +7,7 @@ import urllib.error
 import pytest
 
 from agent.errors import LLMConnectionError, LLMResponseError
-from agent.llm.ollama import ACTION_RESPONSE_SCHEMA, OllamaProvider
+from agent.llm.ollama import ACTION_RESPONSE_SCHEMA, OllamaProvider, action_response_schema
 from agent.models import IssueSpec, PlanStep, RepositorySnapshot, TaskState
 
 
@@ -322,12 +322,10 @@ def test_propose_action_request_formatting():
 
     assert sent_body is not None
     assert sent_body["model"] == "qwen3:8b"
-    assert sent_body["format"] == ACTION_RESPONSE_SCHEMA
-    assert sent_body["format"]["required"] == ["type"]
-    assert sent_body["format"]["properties"]["type"]["enum"] == ["write_file", "edit_file", "finish"]
-    assert {branch["properties"]["type"]["enum"][0] for branch in sent_body["format"]["anyOf"]} == {
-        "write_file", "edit_file", "finish",
-    }
+    assert sent_body["format"] == action_response_schema("write_file")
+    assert sent_body["format"]["required"] == ["type", "path", "content"]
+    assert sent_body["format"]["properties"]["type"]["enum"] == ["write_file"]
+    assert "anyOf" not in sent_body["format"]
     assert sent_body["think"] is False
     assert sent_body["think"] is False
     assert len(sent_body["messages"]) == 2

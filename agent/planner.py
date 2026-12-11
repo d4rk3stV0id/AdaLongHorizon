@@ -202,7 +202,7 @@ class Planner:
     ) -> Plan:
         bounded_snapshot = replace(
             snapshot,
-            files=snapshot.files[:100],
+            files=snapshot.files,
             instructions={k: v[:8000] for k, v in list(snapshot.instructions.items())[:8]},
             git_status=snapshot.git_status[:2000],
             baseline_status=snapshot.baseline_status[:2000],
@@ -217,7 +217,7 @@ class Planner:
         estimate = max(1, len(json.dumps({
             "issue": bounded_issue.__dict__,
             "snapshot": {
-                "files": bounded_snapshot.files,
+                "files": bounded_snapshot.files[:100],
                 "instructions": bounded_snapshot.instructions,
                 "test_command": bounded_snapshot.test_command,
                 "git_status": bounded_snapshot.git_status,
