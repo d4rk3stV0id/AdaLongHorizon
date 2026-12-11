@@ -151,6 +151,18 @@ class Verifier:
             or "error collecting" in combined
         ):
             return HostTestStatus.ENV_UNAVAILABLE
+        has_test_session_evidence = bool(
+            has_real_test_failure
+            or "test session starts" in combined
+            or re.search(r"\bcollected\s+[1-9]\d*\s+item", combined)
+            or re.search(r"\b\d+\s+passed\b", combined)
+            or re.search(r"\b\d+\s+error(?:s)?\b", combined)
+            or "=== errors ===" in combined
+            or "failed (" in combined
+            or re.search(r"\bran\s+\d+\s+test", combined)
+        )
+        if not has_test_session_evidence:
+            return HostTestStatus.ENV_UNAVAILABLE
         return HostTestStatus.TEST_FAILED
 
     def verify(

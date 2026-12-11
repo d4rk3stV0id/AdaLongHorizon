@@ -316,7 +316,10 @@ class GeminiProvider:
 
         return self.chat(
             OllamaProvider.build_action_messages(issue, step, snapshot, state),
-            format=action_response_schema(getattr(step, "action_type", None)),
+            format=action_response_schema(
+                getattr(step, "action_type", None),
+                getattr(step, "expected_files", None),
+            ),
         )
 
     def propose_plan(

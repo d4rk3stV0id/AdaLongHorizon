@@ -14,6 +14,7 @@ from agent.llm.gemini import GeminiProvider
 from agent.llm.ollama import OllamaProvider, action_response_schema
 from agent.models import (
     AgentConfig,
+    BudgetLedger,
     ExecutionOutcomeKind,
     ExecutionRecord,
     IssueSpec,
@@ -169,8 +170,8 @@ def test_observation_memory_dedup_bounds_and_prompt_injection(tmp_path: Path):
     assert is_dup_new is False
 
     issue = IssueSpec("Bug", "Fix bug")
-    snapshot = RepositorySnapshot(str(tmp_path), ["pkg/a.py"], {}, "clean", None, "clean", None)
-    step = PlanStep("s1", "Edit pkg/a.py", expected_files=["pkg/a.py"], action_type="edit_file")
+    snapshot = RepositorySnapshot(str(tmp_path), ["f5.py", "pkg/a.py"], {}, "clean", None, "clean", None)
+    step = PlanStep("s1", "Edit f5.py", expected_files=["f5.py"], action_type="edit_file")
 
     for mode in ("baseline", "compact"):
         state = TaskState(issue)
@@ -461,3 +462,254 @@ def test_stagnation_guard_stops_repeated_read_only_loop_before_max_rounds(git_re
     assert len(rounds) < config.max_rounds
     assert progress.status == ProgressStatus.BLOCKED
     assert progress.rounds[-1].stop_reason == "stagnation"
+
+
+# ---------------------------------------------------------------------------
+# 7. Observation-Anchored Excerpts, Scoped Obs, No-Op Guards & Crash Class
+# ---------------------------------------------------------------------------
+
+
+def test_observation_anchored_excerpts_and_duplicate_read_trim(git_repo: Path):
+    # Large file (~45 KB): col_insert is near line 150 while keyword matches appear near line 950.
+    lines = [f"# filler line {i:04d} padding padding padding padding\n" for i in range(1, 1001)]
+    lines[149] = "    def col_insert(self, pos, other):\n"
+    lines[150] = "        return self._eval_col_insert(pos, other)\n"
+    for idx in range(920, 960):
+        lines[idx] = f"# matrix_helper_keyword_{idx} col_insert note\n"
+    _init_repo(git_repo, {"sympy/matrices/common.py": "".join(lines)})
+    repo = RepositoryAdapter(git_repo)
+    snapshot = repo.inspect()
+
+    issue = IssueSpec("Fix col_insert", "Bug in col_insert matrix_helper_keyword")
+    step = PlanStep("s2", "Edit col_insert", expected_files=["sympy/matrices/common.py"], action_type="edit_file")
+
+    # 1. search_code observation anchors excerpt around line 150 (not 920+) within 12k cap
+    state_search = TaskState(issue, plan=Plan(issue.issue_id, [step]), budget=BudgetLedger(max_token_estimate=200_000))
+    state_search.transient["inspection_observations"] = [{
+        "key": "search_code:def col_insert::25",
+        "action_type": "search_code",
+        "target": "def col_insert",
+        "summary": "# Matches for 'def col_insert' (1 shown):\nsympy/matrices/common.py:150:     def col_insert(self, pos, other):",
+    }]
+    captured_search: list[RepositorySnapshot] = []
+
+    class CaptureProvider:
+        def propose_action(self, i_arg, st_arg, sn_arg, s_arg):
+            captured_search.append(sn_arg)
+            return {"type": "finish", "message": "done"}
+
+    Executor(repo, CaptureProvider()).execute_next(state_search, snapshot, ObservationBundle(state_search.task_id))
+    search_excerpt = captured_search[0].target_file_contents["sympy/matrices/common.py"]
+    assert len(search_excerpt) <= 12_000
+    assert "def col_insert(self, pos, other):" in search_excerpt
+    assert "anchored to search_code line 150" in captured_search[0].target_file_notes["sympy/matrices/common.py"]
+
+    # 2. Recent read_file observation caps local excerpt window to <= 4,000 chars around observed lines
+    step_read = PlanStep("s2_read", "Edit col_insert", expected_files=["sympy/matrices/common.py"], action_type="edit_file")
+    state_read = TaskState(issue, plan=Plan(issue.issue_id, [step_read]), budget=BudgetLedger(max_token_estimate=200_000))
+    state_read.transient["inspection_observations"] = [{
+        "key": "read_file:sympy/matrices/common.py:145:160",
+        "action_type": "read_file",
+        "target": "sympy/matrices/common.py",
+        "summary": "# sympy/matrices/common.py (lines 145-160 of 1000)\n150:     def col_insert(self, pos, other):",
+    }]
+    captured_read: list[RepositorySnapshot] = []
+
+    class CaptureReadProvider:
+        def propose_action(self, i_arg, st_arg, sn_arg, s_arg):
+            captured_read.append(sn_arg)
+            return {"type": "finish", "message": "done"}
+
+    Executor(repo, CaptureReadProvider()).execute_next(state_read, snapshot, ObservationBundle(state_read.task_id))
+    read_excerpt = captured_read[0].target_file_contents["sympy/matrices/common.py"]
+    assert len(read_excerpt) <= 4_000
+    assert "def col_insert(self, pos, other):" in read_excerpt
+    assert "anchored to recent read_file lines 145-160" in captured_read[0].target_file_notes["sympy/matrices/common.py"]
+
+    # 3. Full-file read_file observation omits duplicate target_file_contents completely
+    (git_repo / "small.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    small_step = PlanStep("s3", "Edit small.py", expected_files=["small.py"], action_type="edit_file")
+    state_full = TaskState(issue, plan=Plan(issue.issue_id, [small_step]), budget=BudgetLedger(max_token_estimate=200_000))
+    state_full.transient["inspection_observations"] = [{
+        "key": "read_file:small.py:1:2",
+        "action_type": "read_file",
+        "target": "small.py",
+        "summary": "# small.py (lines 1-2 of 2)\n1: x = 1\n2: y = 2",
+    }]
+    captured_full: list[RepositorySnapshot] = []
+
+    class CaptureFullProvider:
+        def propose_action(self, i_arg, st_arg, sn_arg, s_arg):
+            captured_full.append(sn_arg)
+            return {"type": "finish", "message": "done"}
+
+    Executor(repo, CaptureFullProvider()).execute_next(state_full, repo.inspect(), ObservationBundle(state_full.task_id))
+    assert "small.py" not in captured_full[0].target_file_contents
+    assert "omitted duplicate" in captured_full[0].target_file_notes["small.py"]
+
+
+def test_scoped_observation_memory_and_4k_compact_adaptive_invariance():
+    issue = IssueSpec("Fix bug", "Fix sky_coordinate.py")
+    snapshot = RepositorySnapshot(".", ["astropy/coordinates/sky_coordinate.py", "astropy/coordinates/tests/test_sky_coord.py"], {}, "clean", None, "clean", None)
+    step_test = PlanStep("step_3", "Edit test", expected_files=["astropy/coordinates/tests/test_sky_coord.py"], action_type="edit_file")
+
+    observations = [
+        {
+            "key": "read_file:astropy/coordinates/sky_coordinate.py:580:615",
+            "action_type": "read_file",
+            "target": "astropy/coordinates/sky_coordinate.py",
+            "summary": "UNRELATED_SOURCE_DUMP " + ("a" * 2500),
+        },
+        {
+            "key": "search_code:test_sky_coord::25",
+            "action_type": "search_code",
+            "target": "test_sky_coord",
+            "summary": "astropy/coordinates/tests/test_sky_coord.py:2165: MATCH_LINE",
+        },
+        {
+            "key": "read_file:astropy/coordinates/tests/test_sky_coord.py:2160:2170",
+            "action_type": "read_file",
+            "target": "astropy/coordinates/tests/test_sky_coord.py",
+            "summary": "MATCHING_TEST_OBS " + ("b" * 3500),
+        },
+    ]
+
+    compact_state = TaskState(issue)
+    compact_state.transient["context_mode"] = "compact"
+    compact_state.transient["inspection_observations"] = observations
+
+    adaptive_state = TaskState(issue)
+    adaptive_state.transient["context_mode"] = "adaptive"
+    adaptive_state.transient["adaptive_tier"] = 0
+    adaptive_state.transient["inspection_observations"] = observations
+
+    compact_msgs = OllamaProvider.build_action_messages(issue, step_test, snapshot, compact_state)
+    adaptive_msgs = OllamaProvider.build_action_messages(issue, step_test, snapshot, adaptive_state)
+    assert compact_msgs == adaptive_msgs
+
+    prompt = compact_msgs[1]["content"]
+    assert "UNRELATED_SOURCE_DUMP" not in prompt
+    assert "MATCHING_TEST_OBS" in prompt
+    # 4,000-char cap truncates combined observations cleanly
+    obs_section = prompt.split("Recent Inspection Observations:\n", 1)[1].split("\nPlanned Action Type:", 1)[0].strip()
+    assert len(obs_section) <= 4_000
+
+
+def test_noop_edit_rejected_and_orchestrator_checks_actual_workspace_diff(git_repo: Path):
+    _init_repo(git_repo, {"sympy/core/symbol.py": "class Symbol:\n    pass\n"})
+    repo = RepositoryAdapter(git_repo)
+
+    res = repo.edit_file("sympy/core/symbol.py", [{"old_text": "class Symbol:", "new_text": "class Symbol:"}])
+    assert res.success is False
+    assert "no-op edit: new_text is identical to old_text" in res.stderr
+
+    with pytest.raises(Exception, match="no-op edit: new_text is identical to old_text"):
+        Action.validate({
+            "type": "edit_file",
+            "path": "sympy/core/symbol.py",
+            "edits": [{"old_text": "class Symbol:", "new_text": "class Symbol:"}],
+        })
+
+    # 1. Error-aware retry recovers in-round when attempt 1 is a no-op edit
+    seen_prompts: list[str] = []
+
+    class NoOpThenFixProvider:
+        def __init__(self):
+            self.calls = 0
+
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            return {"steps": [{
+                "step_id": "edit-1",
+                "objective": "Update Symbol",
+                "dependencies": [],
+                "expected_files": ["sympy/core/symbol.py"],
+                "action_type": "edit_file",
+                "acceptance_checks": ["edited"],
+                "risk_level": "low",
+                "estimated_cost": 1,
+            }]}
+
+        def propose_action(self, issue, step, snapshot, state):
+            self.calls += 1
+            seen_prompts.append(OllamaProvider.build_action_messages(issue, step, snapshot, state)[1]["content"])
+            if self.calls == 1:
+                return {
+                    "type": "edit_file",
+                    "path": "sympy/core/symbol.py",
+                    "edits": [{"old_text": "class Symbol:", "new_text": "class Symbol:"}],
+                }
+            return {
+                "type": "edit_file",
+                "path": "sympy/core/symbol.py",
+                "edits": [{"old_text": "class Symbol:", "new_text": "class Symbol:\n    __slots__ = ()"}],
+            }
+
+    config = AgentConfig(workspace=str(git_repo), provider="ollama", max_rounds=3, max_replans=0)
+    orchestrator = Orchestrator(config, NoOpThenFixProvider())
+    orchestrator.repository.run_command = lambda args, timeout=None: ToolResult(
+        "run_command", False, stderr="ModuleNotFoundError: No module named 'mpmath'", exit_code=2,
+    )
+    progress, rounds = orchestrator.run_persistent(IssueSpec("Fix Symbol", "Add slots", ["works"]))
+    assert len(rounds) == 1
+    assert "no-op edit: new_text is identical to old_text" in seen_prompts[1]
+    assert progress.rounds[0].stop_reason == "env_unavailable_after_valid_edits"
+    assert "__slots__ = ()" in (git_repo / "sympy/core/symbol.py").read_text(encoding="utf-8")
+
+    # 2. Orchestrator refuses env_unavailable_after_valid_edits when workspace diff is empty
+    class EmptyDiffProvider:
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            return {"steps": [{
+                "step_id": "edit-empty",
+                "objective": "Update Symbol",
+                "dependencies": [],
+                "expected_files": ["sympy/core/symbol.py"],
+                "action_type": "edit_file",
+                "acceptance_checks": ["edited"],
+                "risk_level": "low",
+                "estimated_cost": 1,
+            }]}
+
+        def propose_action(self, issue, step, snapshot, state):
+            return {
+                "type": "edit_file",
+                "path": "sympy/core/symbol.py",
+                "edits": [{"old_text": "    __slots__ = ()", "new_text": "    __slots__ = ('_x',)"}],
+            }
+
+    orch2 = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama", max_rounds=1), EmptyDiffProvider())
+    orch2.repository.run_command = lambda args, timeout=None: ToolResult(
+        "run_command", False, stderr="ModuleNotFoundError: No module named 'mpmath'", exit_code=2,
+    )
+    # Simulate empty actual workspace diff despite recorded mutation / progress.artifacts
+    orch2._workspace_changed_files = lambda: []
+    progress2, _ = orch2.run_persistent(IssueSpec("Fix Symbol", "Empty diff check", ["works"]))
+    assert progress2.rounds[0].stop_reason != "env_unavailable_after_valid_edits"
+    assert progress2.rounds[0].stop_reason == "no_progress_or_blocked"
+
+
+def test_precollection_pytest_crash_classified_as_env_unavailable_and_unverified(git_repo: Path):
+    crash_stderr = (
+        "Traceback (most recent call last):\n"
+        '  File "astropy/extern/configobj/configobj.py", line 597, in __setitem__\n'
+        "    elif isinstance(value, collections.Mapping) and not unrepr:\n"
+        "AttributeError: module 'collections' has no attribute 'Mapping'\n"
+    )
+    crash_res = ToolResult("run_command", False, stderr=crash_stderr, exit_code=1)
+    assert Verifier.classify_host_test_result(crash_res) == HostTestStatus.ENV_UNAVAILABLE
+
+    real_fail = ToolResult("run_command", False, stdout="=== test session starts ===\n1 failed in 0.10s", exit_code=1)
+    assert Verifier.classify_host_test_result(real_fail) == HostTestStatus.TEST_FAILED
+
+    _init_repo(git_repo, {"mod.py": "x = 1\n"})
+    repo = RepositoryAdapter(git_repo)
+    before = repo.read_file("mod.py")
+    res = repo.edit_file("mod.py", [{"old_text": "x = 1", "new_text": "x = 2"}])
+    rec = ExecutionRecord(
+        "s1", ["mod.py"],
+        {"type": "edit_file", "path": "mod.py", "edits": [{"old_text": "x = 1", "new_text": "x = 2"}]},
+        before, res,
+    )
+    verification = Verifier().verify(repo, [rec], crash_res)
+    assert verification.host_test_status == HostTestStatus.ENV_UNAVAILABLE
+    assert verification.verified is False
+    assert verification.status == VerificationStatus.REJECTED

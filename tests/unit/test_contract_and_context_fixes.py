@@ -228,10 +228,10 @@ def test_large_file_reading_windowed_excerpt_and_honest_headers(tmp_path: Path):
     repo = RepositoryAdapter(tmp_path)
     assert len(repo.read_file("over_100k.py")) > 100_000
 
-    # ~20 KB file fits within the 32,000-char executor budget without truncation
+    # ~9.7 KB file fits within the 12,000-char executor budget without truncation
     medium_file = tmp_path / "medium.py"
-    medium_content = "".join(f"line_{i} = {i}\n" for i in range(1_000))  # ~15 KB
-    assert 8_000 < len(medium_content) < 32_000
+    medium_content = "".join(f"line_{i} = {i}\n" for i in range(700))
+    assert 8_000 < len(medium_content) < 12_000
     medium_file.write_text(medium_content, encoding="utf-8")
 
     issue_med = IssueSpec("Medium edit", "Update medium.py")
@@ -285,6 +285,7 @@ def test_large_file_reading_windowed_excerpt_and_honest_headers(tmp_path: Path):
     )
     snap_huge = captured_huge[0]
     excerpt = snap_huge.target_file_contents["huge.py"]
+    assert len(excerpt) <= 12_000
     assert excerpt.startswith("# [EXCERPT: lines ")
     assert "; file truncated to fit budget]" in excerpt
     assert "def frobnicate_widget_value(item):" in excerpt
@@ -599,3 +600,62 @@ def test_swebench_git_invocations_pass_core_longpaths_true(tmp_path: Path, monke
     assert "-c" in clone_cmd and "core.longpaths=true" in clone_cmd[3:]
     for cmd in calls:
         assert cmd[:3] == ["git", "-c", "core.longpaths=true"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Token-Efficiency & Validation Schema Hardening
+# ---------------------------------------------------------------------------
+
+
+def test_raw_fenced_target_file_rendering_avoids_json_escaping():
+    issue = IssueSpec("Fix bug", "Fix bug in src/mod.py")
+    raw_code = 'def greet(name):\n    return f"hello {name}"\n'
+    snapshot = RepositorySnapshot(
+        ".", ["src/mod.py"], {}, "clean", None, "clean", None,
+        target_file_contents={"src/mod.py": raw_code},
+    )
+    step = PlanStep("s1", "Edit src/mod.py", expected_files=["src/mod.py"], action_type="edit_file")
+    for mode in ("compact", "baseline"):
+        state = TaskState(issue)
+        state.transient["context_mode"] = mode
+        content = OllamaProvider.build_action_messages(issue, step, snapshot, state)[1]["content"]
+        assert "--- src/mod.py ---\n```\n" + raw_code + "\n```" in content
+        assert '\\"hello' not in content
+        assert "\\ndef greet" not in content
+
+
+def test_action_response_schema_tightening_and_gemini_schema_validation():
+    from google.genai import types
+
+    schema = action_response_schema("edit_file", expected_files=["src/mod.py", "src/mod.py"])
+    assert schema["properties"]["path"] == {"type": "string", "enum": ["src/mod.py"]}
+    assert schema["properties"]["edits"]["minItems"] == 1
+    assert schema["properties"]["edits"]["items"]["properties"]["old_text"]["minLength"] == 1
+
+    sanitized = GeminiProvider._gemini_response_schema(schema)
+    assert "additionalProperties" not in sanitized
+    assert "additionalProperties" not in sanitized["properties"]["edits"]["items"]
+    validated = types.Schema.model_validate(sanitized)
+    dumped = validated.model_dump(exclude_none=True, by_alias=True)
+    assert dumped["properties"]["path"]["enum"] == ["src/mod.py"]
+    assert dumped["properties"]["edits"]["minItems"] == 1
+
+
+def test_replanning_normalizes_old_text_nearest_candidate_signatures(tmp_path: Path):
+    repo = RepositoryAdapter(tmp_path)
+    controller = ReplanningController(AgentConfig(workspace=str(tmp_path), max_safe_retries=1), Verifier())
+    rec1 = ExecutionRecord(
+        "s1", ["common.py"], {"type": "edit_file", "path": "common.py"}, None,
+        ToolResult("edit_file", False, stderr="edit 0 old_text was not found in target file (nearest candidate at line 215: 'raise ShapeError(')"),
+    )
+    rec2 = ExecutionRecord(
+        "s1", ["common.py"], {"type": "edit_file", "path": "common.py"}, None,
+        ToolResult("edit_file", False, stderr="edit 0 old_text was not found in target file (nearest candidate at line 130: 'return')"),
+    )
+    out1 = controller.classify(rec1)
+    out2 = controller.classify(rec2)
+    assert out1.signature == out2.signature
+    assert "nearest candidate" not in out1.signature
+    assert "nearest candidate at line 215" in out1.detail
+    assert controller.decide(out1, None) == ReplanDecisionKind.RETRY
+    assert controller.decide(out2, None) == ReplanDecisionKind.REPLAN

@@ -24,7 +24,7 @@ _ACTION_BRANCH_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {
             "type": {"type": "string", "enum": ["write_file"]},
-            "path": {"type": "string"},
+            "path": {"type": "string", "minLength": 1},
             "content": {"type": "string"},
         },
         "required": ["type", "path", "content"],
@@ -34,10 +34,13 @@ _ACTION_BRANCH_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {
             "type": {"type": "string", "enum": ["edit_file"]},
-            "path": {"type": "string"},
-            "edits": {"type": "array", "items": {
+            "path": {"type": "string", "minLength": 1},
+            "edits": {"type": "array", "minItems": 1, "items": {
                 "type": "object",
-                "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}},
+                "properties": {
+                    "old_text": {"type": "string", "minLength": 1},
+                    "new_text": {"type": "string"},
+                },
                 "required": ["old_text", "new_text"],
                 "additionalProperties": False,
             }},
@@ -58,7 +61,7 @@ _ACTION_BRANCH_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {
             "type": {"type": "string", "enum": ["read_file"]},
-            "path": {"type": "string"},
+            "path": {"type": "string", "minLength": 1},
             "start_line": {"type": "integer"},
             "end_line": {"type": "integer"},
         },
@@ -69,7 +72,7 @@ _ACTION_BRANCH_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {
             "type": {"type": "string", "enum": ["search_code"]},
-            "query": {"type": "string"},
+            "query": {"type": "string", "minLength": 1},
             "path_prefix": {"type": "string"},
             "max_matches": {"type": "integer"},
         },
@@ -89,13 +92,23 @@ ACTION_RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 
-def action_response_schema(expected_action_type: str | None = None) -> dict[str, Any]:
+def action_response_schema(
+    expected_action_type: str | None = None,
+    expected_files: list[str] | None = None,
+) -> dict[str, Any]:
     """Return the Executor JSON schema, pinned to ``expected_action_type`` when provided."""
     if expected_action_type is None:
         return copy.deepcopy(ACTION_RESPONSE_SCHEMA)
     if expected_action_type not in _ACTION_BRANCH_SCHEMAS:
         raise ValueError(f"unsupported expected_action_type: {expected_action_type!r}")
-    return copy.deepcopy(_ACTION_BRANCH_SCHEMAS[expected_action_type])
+    schema = copy.deepcopy(_ACTION_BRANCH_SCHEMAS[expected_action_type])
+    if expected_action_type in {"edit_file", "write_file"} and expected_files:
+        allowed_paths = list(dict.fromkeys(
+            p.strip() for p in expected_files if isinstance(p, str) and p.strip()
+        ))
+        if allowed_paths:
+            schema["properties"]["path"] = {"type": "string", "enum": allowed_paths}
+    return schema
 
 
 def _compact_text(value: Any, limit: int = 1800) -> str:
@@ -219,9 +232,20 @@ def _compact_replanning_context(context: Any, tier: int = 0) -> dict[str, Any]:
     }
 
 
+def _render_target_file_blocks(target_file_contents: dict[str, str]) -> str:
+    """Render target file contents as raw fenced blocks without JSON string-escaping bloat."""
+    if not target_file_contents:
+        return "None"
+    blocks: list[str] = []
+    for path, text in target_file_contents.items():
+        fence = "````" if "```" in text else "```"
+        blocks.append(f"--- {path} ---\n{fence}\n{text}\n{fence}")
+    return "\n\n".join(blocks)
+
+
 def _target_file_context(snapshot: RepositorySnapshot) -> tuple[str, str, str]:
     """Render target file contents with an honest full-vs-excerpt header and diagnostics."""
-    target_contents = json.dumps(snapshot.target_file_contents, ensure_ascii=False) if snapshot.target_file_contents else "None"
+    target_contents = _render_target_file_blocks(snapshot.target_file_contents)
     notes = getattr(snapshot, "target_file_notes", None) or {}
     has_excerpt = any(
         "# [EXCERPT:" in value or "[content truncated" in value
@@ -258,16 +282,47 @@ def _previous_action_error_block(step: PlanStep, state: TaskState, *, limit: int
     return f"\nPrevious Attempt Error (fix this in your next action):\n{joined}\n"
 
 
-def _observation_memory_block(state: TaskState, *, limit: int) -> str:
+def _observation_memory_block(
+    state: TaskState,
+    *,
+    limit: int,
+    expected_files: list[str] | None = None,
+    action_type: str | None = None,
+) -> str:
     """Render bounded read-only observations, modified files, and prior-round feedback."""
     sections: list[str] = []
     observations = state.transient.get("inspection_observations")
     if isinstance(observations, list) and observations:
+        filtered = [item for item in observations if isinstance(item, dict)]
+        if action_type in {"edit_file", "write_file"} and expected_files:
+            target_set = {
+                p.replace("\\", "/").strip().lstrip("./")
+                for p in expected_files
+                if isinstance(p, str) and p.strip()
+            }
+            if target_set:
+                matching_read: list[dict[str, Any]] = []
+                matching_search: list[dict[str, Any]] = []
+                other_obs: list[dict[str, Any]] = []
+                for item in filtered:
+                    obs_kind = item.get("action_type")
+                    if obs_kind == "read_file":
+                        obs_target = str(item.get("target") or "").replace("\\", "/").strip().lstrip("./")
+                        if obs_target in target_set:
+                            matching_read.append(item)
+                    elif obs_kind == "search_code":
+                        obs_target = str(item.get("target") or "").replace("\\", "/").strip().lstrip("./")
+                        summary_norm = str(item.get("summary") or "").replace("\\", "/")
+                        if obs_target in target_set or any(t in summary_norm for t in target_set):
+                            matching_search.append(item)
+                        else:
+                            other_obs.append(item)
+                    else:
+                        other_obs.append(item)
+                filtered = matching_read + matching_search + other_obs
         chunks: list[str] = []
         used = 0
-        for item in observations:
-            if not isinstance(item, dict):
-                continue
+        for item in filtered:
             summary = str(item.get("summary") or "").strip()
             if not summary:
                 continue
@@ -322,8 +377,10 @@ def _compact_action_messages(
     criteria = _compact_requirements(issue)
     target_header, target_contents, target_notes_block = _target_file_context(snapshot)
     error_block = _previous_action_error_block(step, state, limit=900)
-    obs_limit = 3000 if tier >= 2 else 6000 if tier == 1 else 12000
-    obs_block = _observation_memory_block(state, limit=obs_limit)
+    obs_limit = 2000 if tier >= 2 else 3000 if tier == 1 else 4000
+    obs_block = _observation_memory_block(
+        state, limit=obs_limit, expected_files=step.expected_files, action_type=step.action_type,
+    )
     files_text = "\n".join(files) if files else "None"
     user_prompt = (
         f"Task Issue: {issue.title}\nDescription: {issue_description}\n"
@@ -338,6 +395,8 @@ def _compact_action_messages(
         f"Planned Action Type: {step.action_type}\n"
         "The action type must match the planned action_type exactly. Use edit_file for localized changes, write_file "
         "only for new files or explicitly requested full replacement, and read_file/search_code for read-only inspection. "
+        "For edit_file, provide a non-empty 'edits' list with non-empty verbatim 'old_text' and a different 'new_text' "
+        "(no-op edits where new_text == old_text are rejected). "
         "Include all imports required by tests."
     )
     return [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
@@ -368,7 +427,7 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
         "remaining_tool_actions": max(0, budget.max_tool_actions - budget.tool_actions),
         "remaining_token_budget": max(0, budget.max_token_estimate - budget.estimated_tokens - budget.actual_tokens),
     }
-    obs_limit = 3000 if tier >= 2 else 6000 if tier == 1 else 12000
+    obs_limit = 2000 if tier >= 2 else 3000 if tier == 1 else 4000
     obs_block = _observation_memory_block(state, limit=obs_limit)
     files_text = "\n".join(files) if files else "None"
     user_prompt = (
@@ -642,7 +701,10 @@ class OllamaProvider:
         """Propose an action for the current step formatted as structured JSON."""
         return self.chat(
             self.build_action_messages(issue, step, snapshot, state),
-            format=action_response_schema(getattr(step, "action_type", None)),
+            format=action_response_schema(
+                getattr(step, "action_type", None),
+                getattr(step, "expected_files", None),
+            ),
         )
 
     @staticmethod
@@ -672,7 +734,9 @@ class OllamaProvider:
 
         files_context = "\n".join(snapshot.files[:50])
         target_header, target_contents, target_notes_block = _target_file_context(snapshot)
-        obs_block = _observation_memory_block(state, limit=12000)
+        obs_block = _observation_memory_block(
+            state, limit=12000, expected_files=step.expected_files, action_type=step.action_type,
+        )
         error_block = _previous_action_error_block(step, state, limit=1500)
         user_prompt = (
             f"Task Issue: {issue.title}\n"
@@ -689,6 +753,8 @@ class OllamaProvider:
             "For a file mutation, the action type must match the planned action_type exactly. "
             "Choose the action that fits the current step. For implementation steps, "
             "Use edit_file for localized changes; one action may contain multiple exact replacements in the same file. "
+            "For edit_file, provide a non-empty 'edits' list with non-empty verbatim 'old_text' and a different 'new_text' "
+            "(no-op edits where new_text == old_text are rejected). "
             "Copy every old_text exactly from the provided contents; each must occur exactly once, and edits must not overlap. "
             "Keep edits small and preserve unrelated content. Use write_file only for new files or explicitly requested full replacement. "
             "When adding tests, include every required import in the same file action as the test body. "

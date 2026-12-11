@@ -116,6 +116,127 @@ def _extract_anchored_excerpt(contents: str, budget: int, query_text: str) -> tu
     return header + body, start_line, end_line, total_lines
 
 
+def _normalize_rel_path(path: str) -> str:
+    return path.replace("\\", "/").strip().lstrip("./")
+
+
+def _observed_target_anchors(observations: Any, path: str) -> tuple[list[tuple[int, int]], list[int]]:
+    """Extract observed read_file line ranges and search_code line hits for ``path``."""
+    if not isinstance(observations, list) or not observations:
+        return [], []
+    target_norm = _normalize_rel_path(path)
+    read_ranges: list[tuple[int, int]] = []
+    search_lines: list[int] = []
+    for item in observations:
+        if not isinstance(item, dict):
+            continue
+        action_type = item.get("action_type")
+        summary = str(item.get("summary") or "")
+        if action_type == "read_file":
+            obs_target = _normalize_rel_path(str(item.get("target") or ""))
+            if obs_target != target_norm:
+                continue
+            match = re.search(r"\(lines\s+(\d+)-(\d+)\s+of\s+\d+", summary)
+            if match:
+                s_line, e_line = int(match.group(1)), int(match.group(2))
+                if s_line >= 1 and e_line >= s_line:
+                    read_ranges.append((s_line, e_line))
+                continue
+            key = str(item.get("key") or "")
+            if key.startswith("read_file:"):
+                parts = key.rsplit(":", 2)
+                if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                    s_line, e_line = int(parts[1]), int(parts[2])
+                    if s_line >= 1 and e_line >= s_line:
+                        read_ranges.append((s_line, e_line))
+        elif action_type == "search_code":
+            for raw_line in summary.splitlines():
+                match = re.match(r"^([^\r\n:]+):(\d+):", raw_line)
+                if not match:
+                    continue
+                if _normalize_rel_path(match.group(1)) == target_norm:
+                    lineno = int(match.group(2))
+                    if lineno >= 1:
+                        search_lines.append(lineno)
+    return read_ranges, search_lines
+
+
+def _extract_line_anchored_excerpt(
+    contents: str, budget: int, anchor_start: int, anchor_end: int,
+) -> tuple[str, int, int, int]:
+    """Extract a contiguous line window centered around 1-based ``[anchor_start, anchor_end]``."""
+    lines = contents.splitlines(keepends=True)
+    total_lines = len(lines)
+    if total_lines == 0 or budget <= 0:
+        return "", 1, 1, total_lines
+
+    clamped_start = max(1, min(anchor_start, total_lines))
+    clamped_end = max(clamped_start, min(anchor_end, total_lines))
+    a_start_idx = clamped_start - 1
+    a_end_idx = clamped_end
+    mid_idx = (a_start_idx + a_end_idx - 1) // 2
+
+    reserve_header = len(f"# [EXCERPT: lines {total_lines}-{total_lines} of {total_lines}; file truncated to fit budget]\n")
+    content_budget = budget - reserve_header
+    if content_budget <= 120:
+        header = f"# [EXCERPT: lines {clamped_start}-{clamped_start} of {total_lines}; file truncated to fit budget]\n"
+        body = lines[a_start_idx][:max(0, budget - len(header))]
+        return header + body, clamped_start, clamped_start, total_lines
+
+    anchor_chars = sum(len(lines[idx]) for idx in range(a_start_idx, a_end_idx))
+    if anchor_chars <= content_budget:
+        start_idx = a_start_idx
+        end_idx = a_end_idx
+        rem = content_budget - anchor_chars
+        before_budget = int(rem * 0.35)
+        after_budget = rem - before_budget
+        before_used = 0
+        while start_idx > 0 and before_used + len(lines[start_idx - 1]) <= before_budget:
+            start_idx -= 1
+            before_used += len(lines[start_idx])
+        after_used = 0
+        while end_idx < total_lines and after_used + len(lines[end_idx]) <= after_budget + (before_budget - before_used):
+            after_used += len(lines[end_idx])
+            end_idx += 1
+        total_used = anchor_chars + before_used + after_used
+        while start_idx > 0 and total_used + len(lines[start_idx - 1]) <= content_budget:
+            start_idx -= 1
+            total_used += len(lines[start_idx])
+        while end_idx < total_lines and total_used + len(lines[end_idx]) <= content_budget:
+            total_used += len(lines[end_idx])
+            end_idx += 1
+    else:
+        before_budget = int(content_budget * 0.35)
+        after_budget = content_budget - before_budget
+        start_idx = mid_idx
+        before_used = 0
+        while start_idx > 0 and before_used + len(lines[start_idx - 1]) <= before_budget:
+            start_idx -= 1
+            before_used += len(lines[start_idx])
+        end_idx = mid_idx
+        after_used = 0
+        while end_idx < total_lines and after_used + len(lines[end_idx]) <= after_budget + (before_budget - before_used):
+            after_used += len(lines[end_idx])
+            end_idx += 1
+        total_used = before_used + after_used
+        while start_idx > 0 and total_used + len(lines[start_idx - 1]) <= content_budget:
+            start_idx -= 1
+            total_used += len(lines[start_idx])
+
+    if end_idx <= start_idx:
+        header = f"# [EXCERPT: lines {mid_idx + 1}-{mid_idx + 1} of {total_lines}; file truncated to fit budget]\n"
+        clipped = lines[mid_idx][:max(0, budget - len(header))]
+        return header + clipped, mid_idx + 1, mid_idx + 1, total_lines
+
+    start_line = start_idx + 1
+    end_line = end_idx
+    header = f"# [EXCERPT: lines {start_line}-{end_line} of {total_lines}; file truncated to fit budget]\n"
+    body = "".join(lines[start_idx:end_idx])
+    if len(header) + len(body) > budget:
+        body = body[:max(0, budget - len(header))]
+    return header + body, start_line, end_line, total_lines
+
+
 def _describe_expected_files(repository: RepositoryAdapter, expected_files: list[str]) -> str:
     """Format expected file paths with on-disk existence status for action error feedback."""
     if not expected_files:
@@ -216,6 +337,11 @@ class Action:
                 if not isinstance(edit.get("new_text"), str):
                     raise ActionValidationError(f"edit_file edit {index} requires a string 'new_text'")
                 normalized_edits.append({"old_text": edit["old_text"], "new_text": edit["new_text"]})
+            if all(
+                edit["old_text"].replace("\r\n", "\n") == edit["new_text"].replace("\r\n", "\n")
+                for edit in normalized_edits
+            ):
+                raise ActionValidationError("no-op edit: new_text is identical to old_text")
             return cls(kind, path=value["path"], edits=normalized_edits)
         if kind == "read_file":
             if not isinstance(value.get("path"), str) or not value["path"].strip():
@@ -314,7 +440,7 @@ class Executor:
         )
         target_file_contents: dict[str, str] = {}
         target_file_notes: dict[str, str] = {}
-        remaining_chars = 32_000
+        remaining_chars = 12_000
         query_parts = [state.issue.title, state.issue.description, step.objective, *step.acceptance_checks]
         for err_key in ("last_action_validation_error", "last_action_error"):
             err_rec = state.transient.get(err_key)
@@ -349,14 +475,51 @@ class Executor:
 
         allocated: dict[str, str] = {}
         pending = sorted(readable_files, key=lambda pair: len(pair[1]))
+        observations_list = state.transient.get("inspection_observations")
         for idx, (path, contents) in enumerate(pending):
+            read_ranges, search_lines = _observed_target_anchors(observations_list, path)
+            total_lines = len(contents.splitlines())
+            if read_ranges:
+                obs_start, obs_end = read_ranges[-1]
+                if total_lines > 0 and obs_start <= 1 and obs_end >= total_lines:
+                    target_file_notes[path] = (
+                        f"omitted duplicate: full file already shown in Recent Inspection Observations "
+                        f"(lines {obs_start}-{obs_end} of {total_lines})"
+                    )
+                    continue
             if remaining_chars <= 0:
                 target_file_notes[path] = f"omitted: target file character budget exhausted ({len(contents)} chars)"
                 continue
             files_left = len(pending) - idx
             file_budget = remaining_chars if files_left == 1 else max(1, remaining_chars // files_left)
             file_budget = min(file_budget, remaining_chars)
-            if len(contents) <= file_budget:
+            if read_ranges and len(contents) > min(file_budget, 4_000):
+                obs_start, obs_end = read_ranges[-1]
+                obs_window_budget = min(file_budget, 4_000)
+                excerpt, start_line, end_line, total_lines = _extract_line_anchored_excerpt(
+                    contents, obs_window_budget, obs_start, obs_end,
+                )
+                allocated[path] = excerpt
+                remaining_chars -= len(excerpt)
+                target_file_notes[path] = (
+                    f"excerpt (lines {start_line}-{end_line} of {total_lines}; "
+                    f"anchored to recent read_file lines {obs_start}-{obs_end}; "
+                    f"truncated from {len(contents)} to {len(excerpt)} chars)"
+                )
+            elif not read_ranges and search_lines and len(contents) > file_budget:
+                anchor_start = min(search_lines)
+                anchor_end = min(max(search_lines), anchor_start + 80)
+                excerpt, start_line, end_line, total_lines = _extract_line_anchored_excerpt(
+                    contents, file_budget, anchor_start, anchor_end,
+                )
+                allocated[path] = excerpt
+                remaining_chars -= len(excerpt)
+                target_file_notes[path] = (
+                    f"excerpt (lines {start_line}-{end_line} of {total_lines}; "
+                    f"anchored to search_code line {anchor_start}; "
+                    f"truncated from {len(contents)} to {len(excerpt)} chars)"
+                )
+            elif len(contents) <= file_budget:
                 allocated[path] = contents
                 remaining_chars -= len(contents)
             else:

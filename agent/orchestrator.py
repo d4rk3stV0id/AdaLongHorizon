@@ -832,7 +832,7 @@ class Orchestrator:
             made_progress = has_new_diff or new_unique_obs or newly_verified > 0
             stagnant_rounds = 0 if made_progress else (stagnant_rounds + 1)
 
-            has_any_workspace_edits = bool(progress.artifacts) or bool(self._workspace_changed_files())
+            has_any_workspace_edits = bool(self._workspace_changed_files())
             static_ok = verification.static_check_passed is not False
             finish_requested = bool(state.transient.get("finish_requested"))
             plan_done_or_finished = (

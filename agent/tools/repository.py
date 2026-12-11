@@ -105,6 +105,12 @@ def apply_text_edits(content: str, edits: list[dict[str, str]]) -> str:
         start, end = _resolve_edit_span(content, old_text, index)
         ranges.append((start, end, new_text.replace("\r\n", "\n")))
 
+    if all(
+        edit["old_text"].replace("\r\n", "\n") == edit["new_text"].replace("\r\n", "\n")
+        for edit in edits
+    ):
+        raise ValueError("no-op edit: new_text is identical to old_text")
+
     ordered_ranges = sorted(ranges, key=lambda item: item[0])
     for previous, current in zip(ordered_ranges, ordered_ranges[1:]):
         if current[0] < previous[1]:

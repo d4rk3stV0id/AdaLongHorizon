@@ -6,6 +6,7 @@ from dataclasses import asdict
 from enum import StrEnum
 from hashlib import sha256
 import json
+import re
 
 from .errors import ActionValidationError, BudgetExceeded, LLMConnectionError
 from .manager import BoundedExecutionContract
@@ -157,6 +158,9 @@ class ReplanningController:
         if "permission" in lower:
             return self._outcome(record.step_id, ExecutionOutcomeKind.TERMINAL_BLOCKER,
                                  InvalidationReason.PERMISSION_DENIED, False, detail)
+        if "no-op edit" in lower:
+            return self._outcome(record.step_id, ExecutionOutcomeKind.NO_PROGRESS,
+                                 InvalidationReason.REPEATED_NO_PROGRESS, True, detail)
         if "does not exist" in lower or "not found" in lower or "missing" in lower:
             return self._outcome(record.step_id, ExecutionOutcomeKind.OPERATION_BLOCKED,
                                  InvalidationReason.MISSING_RESOURCE, False, detail)
@@ -268,7 +272,20 @@ class ReplanningController:
         return sha256(value.encode()).hexdigest()
 
     @staticmethod
-    def _outcome(step_id: str | None, kind: ExecutionOutcomeKind, reason: InvalidationReason | None,
+    def _normalize_signature_detail(detail: str) -> str:
+        """Strip variable line/candidate hints from old_text errors so retries deduplicate."""
+        lower = detail.lower()
+        if "old_text was not found" in lower or "old_text was found multiple times" in lower:
+            normalized = re.sub(r"\s*\(nearest candidate at line \d+:.*?\)", "", detail, flags=re.IGNORECASE)
+            normalized = re.sub(r"\s*\(\d+\s+(?:trailing-whitespace\s+)?matches\)", "", normalized, flags=re.IGNORECASE)
+            normalized = re.sub(r"\s*at lines\s+[0-9,\s]+", "", normalized, flags=re.IGNORECASE)
+            normalized = re.sub(r"\s+", " ", normalized).strip()
+            return normalized
+        return detail
+
+    @classmethod
+    def _outcome(cls, step_id: str | None, kind: ExecutionOutcomeKind, reason: InvalidationReason | None,
                  retryable: bool, detail: str) -> ExecutionOutcome:
-        signature = f"{step_id or '-'}:{kind.value}:{reason.value if reason else '-'}:{detail[:160].lower()}"
+        sig_detail = cls._normalize_signature_detail(detail)
+        signature = f"{step_id or '-'}:{kind.value}:{reason.value if reason else '-'}:{sig_detail[:160].lower()}"
         return ExecutionOutcome(step_id, kind, reason, signature, retryable, detail)

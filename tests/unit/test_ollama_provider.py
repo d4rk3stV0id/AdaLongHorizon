@@ -322,7 +322,7 @@ def test_propose_action_request_formatting():
 
     assert sent_body is not None
     assert sent_body["model"] == "qwen3:8b"
-    assert sent_body["format"] == action_response_schema("write_file")
+    assert sent_body["format"] == action_response_schema("write_file", expected_files=["src/math.py"])
     assert sent_body["format"]["required"] == ["type", "path", "content"]
     assert sent_body["format"]["properties"]["type"]["enum"] == ["write_file"]
     assert "anyOf" not in sent_body["format"]
