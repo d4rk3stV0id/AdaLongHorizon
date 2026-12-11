@@ -81,8 +81,10 @@ class InvalidationReason(StrEnum):
     UNSAFE_RETRY = "unsafe_retry"
 
 
-# PlanStep describes file mutations; "finish" remains an executor control action.
-PLAN_ACTION_TYPES = frozenset({"write_file", "edit_file"})
+# PlanStep describes file mutations and read-only inspections; "finish" remains an executor control action.
+MUTATION_ACTION_TYPES = frozenset({"write_file", "edit_file"})
+READ_ONLY_ACTION_TYPES = frozenset({"read_file", "search_code"})
+PLAN_ACTION_TYPES = MUTATION_ACTION_TYPES | READ_ONLY_ACTION_TYPES
 
 
 # ---------------------------------------------------------------------------

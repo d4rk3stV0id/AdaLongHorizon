@@ -183,4 +183,6 @@ def test_schema_adapter_tracks_plan_step_domain_fields():
         "step_id", "objective", "dependencies", "expected_files", "action_type",
         "acceptance_checks", "risk_level", "estimated_cost",
     }
-    assert set(step_schema["properties"]["action_type"]["enum"]) == {"write_file", "edit_file"}
+    assert set(step_schema["properties"]["action_type"]["enum"]) == {
+        "write_file", "edit_file", "read_file", "search_code",
+    }

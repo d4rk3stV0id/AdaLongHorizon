@@ -12,10 +12,13 @@ from dataclasses import asdict, dataclass, replace
 from time import perf_counter
 from uuid import uuid4
 
+from typing import Any
+
 from .errors import ActionValidationError, BudgetExceeded, RepositoryError
 from .llm.base import LLMProvider, LLMResponse
 from .models import (
-    ExecutionRecord, ObservationBundle, PLAN_ACTION_TYPES, PlanStep,
+    ExecutionRecord, MUTATION_ACTION_TYPES, ObservationBundle,
+    PLAN_ACTION_TYPES, PlanStep, READ_ONLY_ACTION_TYPES,
     RepositorySnapshot, StepStatus, TaskState, ToolResult,
 )
 from .tools.repository import RepositoryAdapter
@@ -127,6 +130,38 @@ def _describe_expected_files(repository: RepositoryAdapter, expected_files: list
     return ", ".join(parts)
 
 
+def record_inspection_observation(
+    observations: list[dict[str, Any]],
+    entry: dict[str, Any],
+    *,
+    max_items: int = 4,
+    max_total_chars: int = 12_000,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Append a bounded, deduplicated read-only observation summary and report novelty."""
+    key = str(entry.get("key") or "")
+    existing_keys = {str(item.get("key") or "") for item in observations if isinstance(item, dict)}
+    is_new_unique = bool(key) and key not in existing_keys
+
+    summary = str(entry.get("summary") or "")
+    if len(summary) > max_total_chars:
+        summary = summary[: max_total_chars - 20].rstrip() + "\n... [truncated]"
+    normalized = {**entry, "key": key, "summary": summary}
+
+    updated = [dict(item) for item in observations if isinstance(item, dict) and str(item.get("key") or "") != key]
+    updated.append(normalized)
+    while len(updated) > max_items:
+        updated.pop(0)
+    while len(updated) > 1 and sum(len(str(item.get("summary") or "")) for item in updated) > max_total_chars:
+        updated.pop(0)
+    return updated, is_new_unique
+
+
+def _observation_key(action: "Action") -> str:
+    if action.type == "read_file":
+        return f"read_file:{action.path}:{action.start_line or 1}:{action.end_line or ''}"
+    return f"search_code:{action.query}:{action.path_prefix or ''}:{action.max_matches or 25}"
+
+
 # ---------------------------------------------------------------------------
 # Action schema
 # ---------------------------------------------------------------------------
@@ -141,6 +176,11 @@ class Action:
     content: str | None = None
     message: str | None = None
     edits: list[dict[str, str]] | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    query: str | None = None
+    path_prefix: str | None = None
+    max_matches: int | None = None
 
     @classmethod
     def validate(cls, value: dict[str, object]) -> "Action":
@@ -177,6 +217,33 @@ class Action:
                     raise ActionValidationError(f"edit_file edit {index} requires a string 'new_text'")
                 normalized_edits.append({"old_text": edit["old_text"], "new_text": edit["new_text"]})
             return cls(kind, path=value["path"], edits=normalized_edits)
+        if kind == "read_file":
+            if not isinstance(value.get("path"), str) or not value["path"].strip():
+                raise ActionValidationError("read_file action requires a non-empty 'path'")
+            start_line = value.get("start_line", 1)
+            if start_line is None:
+                start_line = 1
+            if isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1:
+                raise ActionValidationError("read_file action 'start_line' must be an integer >= 1")
+            end_line = value.get("end_line")
+            if end_line is not None and (
+                isinstance(end_line, bool) or not isinstance(end_line, int) or end_line < start_line
+            ):
+                raise ActionValidationError("read_file action 'end_line' must be an integer >= start_line")
+            return cls(kind, path=value["path"].strip(), start_line=start_line, end_line=end_line)
+        if kind == "search_code":
+            if not isinstance(value.get("query"), str) or not value["query"].strip():
+                raise ActionValidationError("search_code action requires a non-empty 'query'")
+            raw_prefix = value.get("path_prefix")
+            if raw_prefix is not None and not isinstance(raw_prefix, str):
+                raise ActionValidationError("search_code action 'path_prefix' must be a string")
+            path_prefix = raw_prefix.strip() if isinstance(raw_prefix, str) and raw_prefix.strip() else None
+            max_matches = value.get("max_matches", 25)
+            if max_matches is None:
+                max_matches = 25
+            if isinstance(max_matches, bool) or not isinstance(max_matches, int) or max_matches < 1:
+                raise ActionValidationError("search_code action 'max_matches' must be an integer >= 1")
+            return cls(kind, query=value["query"], path_prefix=path_prefix, max_matches=max_matches)
         if kind == "finish":
             return cls(kind, message=str(value.get("message", "")))
         raise ActionValidationError("provider returned an invalid action schema")
@@ -256,28 +323,29 @@ class Executor:
         query_text = "\n".join(query_parts)
 
         readable_files: list[tuple[str, str]] = []
-        for path in step.expected_files[:10]:
-            try:
-                contents = self.repository.read_file(path)
-                readable_files.append((path, contents))
-            except (RepositoryError, UnicodeError, OSError) as exc:
-                if isinstance(exc, UnicodeError):
-                    target_file_notes[path] = f"unreadable: binary or non-UTF-8 file ({exc})"
-                    continue
+        if step.action_type not in READ_ONLY_ACTION_TYPES:
+            for path in step.expected_files[:10]:
                 try:
-                    resolved = self.repository._path(path)
-                except RepositoryError:
-                    target_file_notes[path] = f"unreadable: {exc}"
-                else:
-                    if not resolved.is_file():
-                        target_file_notes[path] = "file does not exist on disk (new file or wrong path)"
-                    elif resolved.stat().st_size > self.repository.max_file_bytes:
-                        target_file_notes[path] = (
-                            f"unreadable: file size {resolved.stat().st_size} bytes exceeds "
-                            f"max_file_bytes ({self.repository.max_file_bytes})"
-                        )
-                    else:
+                    contents = self.repository.read_file(path)
+                    readable_files.append((path, contents))
+                except (RepositoryError, UnicodeError, OSError) as exc:
+                    if isinstance(exc, UnicodeError):
+                        target_file_notes[path] = f"unreadable: binary or non-UTF-8 file ({exc})"
+                        continue
+                    try:
+                        resolved = self.repository._path(path)
+                    except RepositoryError:
                         target_file_notes[path] = f"unreadable: {exc}"
+                    else:
+                        if not resolved.is_file():
+                            target_file_notes[path] = "file does not exist on disk (new file or wrong path)"
+                        elif resolved.stat().st_size > self.repository.max_file_bytes:
+                            target_file_notes[path] = (
+                                f"unreadable: file size {resolved.stat().st_size} bytes exceeds "
+                                f"max_file_bytes ({self.repository.max_file_bytes})"
+                            )
+                        else:
+                            target_file_notes[path] = f"unreadable: {exc}"
 
         allocated: dict[str, str] = {}
         pending = sorted(readable_files, key=lambda pair: len(pair[1]))
@@ -451,11 +519,82 @@ class Executor:
 
         if action.type == "finish":
             state.transient["provider_message"] = action.message
+            state.transient["finish_requested"] = {
+                "step_id": step.step_id,
+                "message": action.message or "",
+            }
             step.status = StepStatus.SKIPPED
             return False
 
         # Tool action
         state.budget.record("tool")
+        if action.type in READ_ONLY_ACTION_TYPES:
+            action_id = uuid4().hex
+            action_started = perf_counter()
+            self._emit("tool_action_started", {
+                "action_id": action_id, "step_id": step.step_id,
+                "action_type": action.type, "path": action.path, "query": action.query,
+            })
+            try:
+                if action.type == "read_file":
+                    output = self.repository.read_file_range(
+                        action.path or "",
+                        start_line=action.start_line or 1,
+                        end_line=action.end_line,
+                    )
+                else:
+                    output = self.repository.search_code(
+                        action.query or "",
+                        path_prefix=action.path_prefix,
+                        max_matches=action.max_matches or 25,
+                    )
+                result = ToolResult(action.type, True, stdout=output, changed_files=[])
+            except RepositoryError as exc:
+                result = ToolResult(action.type, False, stderr=str(exc), changed_files=[])
+            self._emit("tool_action_completed", {
+                "action_id": action_id, "step_id": step.step_id,
+                "action_type": action.type, "success": result.success, "exit_code": result.exit_code,
+                "timed_out": result.timed_out, "changed_files": [],
+                "local_duration_ms": round((perf_counter() - action_started) * 1000, 3),
+                "duration_source": "locally_measured",
+            })
+            observations.results.append(result)
+            observations.execution_records.append(ExecutionRecord(
+                step_id=step.step_id,
+                expected_files=list(step.expected_files),
+                action=asdict(action),
+                before_content=None,
+                tool_result=result,
+            ))
+            if result.success:
+                obs_key = _observation_key(action)
+                updated_obs, _ = record_inspection_observation(
+                    state.transient.get("inspection_observations", []),
+                    {
+                        "key": obs_key,
+                        "action_type": action.type,
+                        "target": action.path or action.query or "",
+                        "summary": result.stdout,
+                    },
+                )
+                state.transient["inspection_observations"] = updated_obs
+                state.transient.setdefault("round_observation_keys", []).append(obs_key)
+                step.status = StepStatus.COMPLETED
+                step.evidence_refs.append(f"{action.type}:{action.path or action.query}")
+                state.completed_steps.append(step.step_id)
+                state.transient.pop("last_action_error", None)
+                state.transient.pop("last_action_validation_error", None)
+            else:
+                step.status = StepStatus.FAILED
+                state.transient["last_action_error"] = {
+                    "step_id": step.step_id,
+                    "operation": action.type,
+                    "path": action.path or action.query,
+                    "error": result.stderr or f"{action.type} failed",
+                }
+            state.transient["last_step"] = step.step_id
+            return True
+
         before_content = None
         if action.type == "edit_file":
             try:

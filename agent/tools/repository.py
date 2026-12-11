@@ -154,6 +154,175 @@ class RepositoryAdapter:
             raise RepositoryError("file is missing or exceeds the read limit")
         return path.read_text(encoding="utf-8")
 
+    def read_file_range(
+        self,
+        path: str,
+        start_line: int = 1,
+        end_line: int | None = None,
+        max_lines: int = 200,
+        max_chars: int = 12_000,
+    ) -> str:
+        """Read a bounded 1-based line range from a repository-relative text file."""
+        if not isinstance(path, str) or not path.strip():
+            raise RepositoryError("path must be a non-empty string")
+        if isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1:
+            raise RepositoryError("start_line must be an integer >= 1")
+        if end_line is not None and (
+            isinstance(end_line, bool) or not isinstance(end_line, int) or end_line < start_line
+        ):
+            raise RepositoryError("end_line must be an integer >= start_line")
+        if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1:
+            raise RepositoryError("max_lines must be an integer >= 1")
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
+            raise RepositoryError("max_chars must be an integer >= 1")
+
+        target = self._path(path)
+        if not target.is_file():
+            raise RepositoryError(f"target file does not exist: {path}")
+        if target.stat().st_size > self.max_file_bytes:
+            raise RepositoryError(
+                f"target file exceeds the read limit ({self.max_file_bytes} bytes): {path}"
+            )
+        raw = target.read_bytes()
+        if b"\x00" in raw:
+            raise RepositoryError(f"target file appears to be binary: {path}")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RepositoryError(f"target file is not valid UTF-8 text: {path}") from exc
+
+        rel = target.relative_to(self.root).as_posix()
+        lines = text.splitlines()
+        total_lines = len(lines)
+        if total_lines == 0:
+            header = f"# {rel} (0 lines total; empty file)"
+            return header[:max_chars]
+        if start_line > total_lines:
+            header = f"# {rel} (lines {start_line}-{start_line} requested; file has {total_lines} lines total)"
+            return header[:max_chars]
+
+        requested_end = total_lines if end_line is None else min(end_line, total_lines)
+        capped_end = min(requested_end, start_line + max_lines - 1)
+        line_cap_truncated = capped_end < requested_end
+
+        numbered: list[str] = []
+        reserve = len(f"# {rel} (lines {start_line}-{total_lines} of {total_lines}; truncated to max_chars)\n")
+        used = 0
+        actual_end = start_line - 1
+        char_truncated = False
+        for lineno in range(start_line, capped_end + 1):
+            entry = f"{lineno}: {lines[lineno - 1]}"
+            extra = len(entry) + (1 if numbered else 0)
+            if used + extra > max(0, max_chars - reserve):
+                if not numbered:
+                    budget = max(0, max_chars - reserve)
+                    numbered.append(entry[:budget])
+                    actual_end = lineno
+                char_truncated = True
+                break
+            numbered.append(entry)
+            used += extra
+            actual_end = lineno
+
+        notes: list[str] = []
+        if line_cap_truncated:
+            notes.append(f"capped at {max_lines} lines")
+        if char_truncated:
+            notes.append("truncated to max_chars")
+        suffix = f"; {'; '.join(notes)}" if notes else ""
+        if actual_end < start_line:
+            header = f"# {rel} (lines {start_line}-{capped_end} of {total_lines}{suffix})"
+            return header[:max_chars]
+        header = f"# {rel} (lines {start_line}-{actual_end} of {total_lines}{suffix})"
+        result = header + "\n" + "\n".join(numbered)
+        return result[:max_chars]
+
+    def search_code(
+        self,
+        query: str,
+        path_prefix: str | None = None,
+        max_matches: int = 25,
+        max_chars: int = 8_000,
+    ) -> str:
+        """Search repository text files for a literal substring within strict size caps."""
+        if not isinstance(query, str) or not query.strip():
+            raise RepositoryError("search query must be a non-empty string")
+        if isinstance(max_matches, bool) or not isinstance(max_matches, int) or max_matches < 1:
+            raise RepositoryError("max_matches must be an integer >= 1")
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
+            raise RepositoryError("max_chars must be an integer >= 1")
+        effective_max_matches = min(max_matches, 100)
+
+        candidate_files: list[tuple[str, Path]] = []
+        walk_root = self.root
+        if path_prefix is not None and path_prefix.strip():
+            base = self._path(path_prefix.strip())
+            if not base.exists():
+                return f"# No matches found for {query!r} under {path_prefix.strip()!r} (path does not exist)."[:max_chars]
+            if base.is_file():
+                candidate_files.append((base.relative_to(self.root).as_posix(), base))
+                walk_root = None
+            else:
+                walk_root = base
+        if walk_root is not None:
+            for current, dirs, names in os.walk(walk_root, followlinks=False):
+                dirs[:] = sorted(d for d in dirs if d not in self.IGNORED and not (Path(current) / d).is_symlink())
+                for name in sorted(names):
+                    p = Path(current) / name
+                    if p.is_symlink():
+                        continue
+                    candidate_files.append((p.relative_to(self.root).as_posix(), p))
+
+        candidate_files.sort(key=lambda item: (0 if item[0].endswith(".py") else 1, item[0]))
+
+        def _collect_matches(case_sensitive: bool) -> tuple[list[str], bool]:
+            matches: list[str] = []
+            truncated = False
+            needle = query if case_sensitive else query.lower()
+            used = 0
+            reserve = 120
+            for rel, file_path in candidate_files:
+                try:
+                    if not file_path.is_file() or file_path.stat().st_size > self.max_file_bytes:
+                        continue
+                    raw = file_path.read_bytes()
+                    if b"\x00" in raw:
+                        continue
+                    text = raw.decode("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                for lineno, raw_line in enumerate(text.splitlines(), start=1):
+                    haystack = raw_line if case_sensitive else raw_line.lower()
+                    if needle in haystack:
+                        formatted = f"{rel}:{lineno}: {raw_line.rstrip()[:300]}"
+                        extra = len(formatted) + (1 if matches else 0)
+                        if len(matches) >= effective_max_matches or used + extra > max(0, max_chars - reserve):
+                            if not matches and used == 0:
+                                matches.append(formatted[:max(0, max_chars - reserve)])
+                            truncated = True
+                            return matches, truncated
+                        matches.append(formatted)
+                        used += extra
+            return matches, truncated
+
+        exact_matches, truncated = _collect_matches(case_sensitive=True)
+        if exact_matches:
+            note = " (truncated to limit)" if truncated else ""
+            header = f"# Matches for {query!r} ({len(exact_matches)} shown{note}):"
+            return (header + "\n" + "\n".join(exact_matches))[:max_chars]
+
+        ci_matches, ci_truncated = _collect_matches(case_sensitive=False)
+        if ci_matches:
+            note = " (truncated to limit)" if ci_truncated else ""
+            header = (
+                f"# No exact case-sensitive matches for {query!r}; "
+                f"showing case-insensitive matches ({len(ci_matches)} shown{note}):"
+            )
+            return (header + "\n" + "\n".join(ci_matches))[:max_chars]
+
+        scope = f" under {path_prefix.strip()!r}" if path_prefix and path_prefix.strip() else ""
+        return f"# No matches found for {query!r}{scope}."[:max_chars]
+
     def write_file(self, relative: str, content: str) -> ToolResult:
         path = self._path(relative)
         encoded = content.encode("utf-8")

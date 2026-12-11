@@ -67,7 +67,7 @@ def test_action_response_schema_default_and_invalid_type():
     full = action_response_schema(None)
     assert full == ACTION_RESPONSE_SCHEMA
     assert full is not ACTION_RESPONSE_SCHEMA
-    assert len(full["anyOf"]) == 3
+    assert len(full["anyOf"]) == 5
     with pytest.raises(ValueError, match="unsupported expected_action_type"):
         action_response_schema("delete_file")
 

@@ -20,7 +20,7 @@ _ROUND_TRACE_REQUIRED_FIELDS = {
 _ROUND_TRACE_OPTIONAL_FIELDS = {
     "provider_latency_ms", "planning_result", "pending_requirements",
     "pending_requirement_ids", "newly_verified_requirements",
-    "revision_history",
+    "revision_history", "host_test_status", "static_check_passed", "stop_reason",
 }
 
 
@@ -65,6 +65,9 @@ class RoundTrace:
     newly_verified_requirements: int | None = None
     final_outcome: str | None = None
     revision_history: list[dict[str, Any]] = field(default_factory=list)
+    host_test_status: str | None = None
+    static_check_passed: bool | None = None
+    stop_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -338,6 +341,8 @@ def _round_trace_from_dict(value: Any) -> RoundTrace:
         raise ValueError("malformed round trace")
     if not isinstance(value["revision_history"], list) or not all(isinstance(item, dict) for item in value["revision_history"]):
         raise ValueError("malformed round trace")
-    if any(value[name] is not None and not isinstance(value[name], str) for name in ("planning_result", "verification_result", "final_outcome")):
+    if any(value[name] is not None and not isinstance(value[name], str) for name in ("planning_result", "verification_result", "final_outcome", "host_test_status", "stop_reason")):
+        raise ValueError("malformed round trace")
+    if value["static_check_passed"] is not None and not isinstance(value["static_check_passed"], bool):
         raise ValueError("malformed round trace")
     return RoundTrace(**value)

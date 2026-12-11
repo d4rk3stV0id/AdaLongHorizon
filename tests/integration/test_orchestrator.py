@@ -263,14 +263,17 @@ def test_mea_round_limit_blocks_without_manufacturing_completion(git_repo: Path)
 
 def test_persistent_run_stops_after_a_rejected_first_round(git_repo: Path):
     (git_repo / "pyproject.toml").write_text("", encoding="utf-8")
-    orchestrator = Orchestrator(AgentConfig(workspace=str(git_repo)), FailureMockProvider())
+    config = AgentConfig(workspace=str(git_repo))
+    orchestrator = Orchestrator(config, FailureMockProvider())
     issue = IssueSpec("Add function", "Add a function and tests", ["R1", "R2"])
 
     progress, rounds = orchestrator.run_persistent(issue)
 
-    assert len(rounds) == 1
+    # Under TEST_FAILED, multi-round allows bounded retry rounds until stagnation or failure-cap halts.
+    assert 1 <= len(rounds) < config.max_rounds
     assert [item.status for item in progress.requirements] == [RequirementStatus.PENDING, RequirementStatus.PENDING]
     assert progress.status.value == "blocked"
+    assert progress.rounds[-1].stop_reason in {"stagnation", "budget_exhausted"}
 
 
 def test_multi_round_run_exposes_one_trace_per_round_and_run_summary(git_repo: Path):

@@ -104,6 +104,9 @@ class ReplanningController:
         error: Exception | None = None,
         *,
         step_id: str | None = None,
+        finish_requested: bool = False,
+        has_mutations: bool = False,
+        has_observations: bool = False,
     ) -> ExecutionOutcome:
         if error is not None:
             detail = f"{type(error).__name__}: {error}"
@@ -128,6 +131,14 @@ class ReplanningController:
             return self._outcome(step_id, ExecutionOutcomeKind.OPERATION_BLOCKED,
                                  InvalidationReason.UNAVAILABLE_OPERATION, False, detail)
         if record is None:
+            if finish_requested:
+                if has_mutations:
+                    detail = "finish requested after workspace mutations"
+                elif has_observations:
+                    detail = "finish requested after read-only inspection"
+                else:
+                    detail = "finish requested with no repository mutations"
+                return self._outcome(step_id, ExecutionOutcomeKind.PROGRESS, None, False, detail)
             return self._outcome(step_id, ExecutionOutcomeKind.TERMINAL_BLOCKER, InvalidationReason.UNAVAILABLE_OPERATION, False, "no execution record")
         result = record.tool_result
         detail = result.stderr or result.stdout or "tool attempt completed"

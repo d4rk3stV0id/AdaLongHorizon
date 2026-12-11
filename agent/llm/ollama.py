@@ -54,13 +54,38 @@ _ACTION_BRANCH_SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["type", "message"],
         "additionalProperties": False,
     },
+    "read_file": {
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": ["read_file"]},
+            "path": {"type": "string"},
+            "start_line": {"type": "integer"},
+            "end_line": {"type": "integer"},
+        },
+        "required": ["type", "path"],
+        "additionalProperties": False,
+    },
+    "search_code": {
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": ["search_code"]},
+            "query": {"type": "string"},
+            "path_prefix": {"type": "string"},
+            "max_matches": {"type": "integer"},
+        },
+        "required": ["type", "query"],
+        "additionalProperties": False,
+    },
 }
 
 ACTION_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"type": {"type": "string", "enum": ["write_file", "edit_file", "finish"]}},
+    "properties": {"type": {"type": "string", "enum": ["write_file", "edit_file", "read_file", "search_code", "finish"]}},
     "required": ["type"],
-    "anyOf": [copy.deepcopy(_ACTION_BRANCH_SCHEMAS[name]) for name in ("write_file", "edit_file", "finish")],
+    "anyOf": [
+        copy.deepcopy(_ACTION_BRANCH_SCHEMAS[name])
+        for name in ("write_file", "edit_file", "read_file", "search_code", "finish")
+    ],
 }
 
 
@@ -233,12 +258,51 @@ def _previous_action_error_block(step: PlanStep, state: TaskState, *, limit: int
     return f"\nPrevious Attempt Error (fix this in your next action):\n{joined}\n"
 
 
+def _observation_memory_block(state: TaskState, *, limit: int) -> str:
+    """Render bounded read-only observations, modified files, and prior-round feedback."""
+    sections: list[str] = []
+    observations = state.transient.get("inspection_observations")
+    if isinstance(observations, list) and observations:
+        chunks: list[str] = []
+        used = 0
+        for item in observations:
+            if not isinstance(item, dict):
+                continue
+            summary = str(item.get("summary") or "").strip()
+            if not summary:
+                continue
+            label = f"[{item.get('action_type', 'inspect')}: {item.get('target', '')}]"
+            entry = f"{label}\n{summary}"
+            if used + len(entry) > limit:
+                remaining = max(0, limit - used - len(label) - 24)
+                if remaining > 80:
+                    chunks.append(f"{label}\n{summary[:remaining].rstrip()} ...[truncated]")
+                break
+            chunks.append(entry)
+            used += len(entry) + 2
+        if chunks:
+            sections.append("Recent Inspection Observations:\n" + "\n\n".join(chunks))
+
+    modified = state.transient.get("modified_files_summary")
+    if isinstance(modified, list) and modified:
+        sections.append("Currently Modified Files:\n" + ", ".join(str(p) for p in modified[:20]))
+
+    prior_feedback = state.transient.get("prior_round_feedback")
+    if isinstance(prior_feedback, str) and prior_feedback.strip():
+        sections.append("Prior Round Diagnostic (address this):\n" + prior_feedback.strip()[:2000])
+
+    if not sections:
+        return ""
+    return "\n" + "\n\n".join(sections) + "\n"
+
+
 def _compact_action_messages(
     issue: IssueSpec, step: PlanStep, snapshot: RepositorySnapshot, state: TaskState,
 ) -> list[dict[str, str]]:
     system_prompt = (
         "You are a software engineering assistant. Respond only with one JSON object representing the next action. "
         "Use exactly one allowed action shape: write_file(path, content), edit_file(path, edits[{old_text,new_text}]), "
+        "read_file(path, start_line?, end_line?), search_code(query, path_prefix?, max_matches?), "
         "or finish(message). Do not add other fields or commentary. Copy old_text exactly and keep edits localized."
     )
     hints = _path_hints(issue.title, issue.description, step.objective, step.expected_files,
@@ -258,6 +322,8 @@ def _compact_action_messages(
     criteria = _compact_requirements(issue)
     target_header, target_contents, target_notes_block = _target_file_context(snapshot)
     error_block = _previous_action_error_block(step, state, limit=900)
+    obs_limit = 3000 if tier >= 2 else 6000 if tier == 1 else 12000
+    obs_block = _observation_memory_block(state, limit=obs_limit)
     files_text = "\n".join(files) if files else "None"
     user_prompt = (
         f"Task Issue: {issue.title}\nDescription: {issue_description}\n"
@@ -267,10 +333,12 @@ def _compact_action_messages(
         f"Relevant Repository Instructions:\n{instructions}\n\n"
         f"Relevant Available Files:\n{files_text}\n\n"
         f"{target_header}\n{target_contents}{target_notes_block}\n"
+        f"{obs_block}"
         f"{error_block}"
         f"Planned Action Type: {step.action_type}\n"
-        "The action type must match the planned action_type exactly. Use edit_file for localized changes and write_file "
-        "only for new files or explicitly requested full replacement. Include all imports required by tests."
+        "The action type must match the planned action_type exactly. Use edit_file for localized changes, write_file "
+        "only for new files or explicitly requested full replacement, and read_file/search_code for read-only inspection. "
+        "Include all imports required by tests."
     )
     return [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
 
@@ -300,6 +368,8 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
         "remaining_tool_actions": max(0, budget.max_tool_actions - budget.tool_actions),
         "remaining_token_budget": max(0, budget.max_token_estimate - budget.estimated_tokens - budget.actual_tokens),
     }
+    obs_limit = 3000 if tier >= 2 else 6000 if tier == 1 else 12000
+    obs_block = _observation_memory_block(state, limit=obs_limit)
     files_text = "\n".join(files) if files else "None"
     user_prompt = (
         f"Issue title: {issue.title}\nIssue description: {description}\n"
@@ -309,9 +379,13 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
         f"Relevant available files (other repository paths are omitted):\n{files_text}\n\n"
         f"Project instructions:\n{instructions}\n\n"
         f"Test command: {json.dumps(snapshot.test_command)}\nGit status: {_compact_text(snapshot.git_status, 900)}\n"
+        f"{obs_block}"
         "Ground the plan in the issue, available files, and instructions. Plan only pending requirements; absent paths are new files. "
         "Edit the relevant repository source files directly; do NOT create standalone reproduction scripts (such as reproduce_issue.py) "
         "because the Executor cannot run arbitrary scripts and untracked scripts pollute the patch. "
+        "Available read-only inspection actions: read_file(path, start_line, end_line) and search_code(query, path_prefix, max_matches). "
+        "If the target file and exact edit are already clear from context, plan edit_file directly without wasting calls on inspection; "
+        "if the target file/symbol is uncertain or truncated, plan 1-2 focused search_code/read_file steps first, then edit in the next step or next round. "
         "Use small file mutation steps, edit_file for localized changes, write_file for new/full replacement files. "
         "Dependencies must refer to step IDs in this plan. Return only the object matching the provided JSON Schema."
     )
@@ -587,13 +661,18 @@ class OllamaProvider:
             '   {"type": "write_file", "path": "<relative_path>", "content": "<file_content>"}\n'
             "2. Edit one existing file with one or more exact, unique text replacements:\n"
             '   {"type": "edit_file", "path": "<relative_path>", "edits": [{"old_text": "<exact unique text>", "new_text": "<replacement>"}]}\n'
-            "3. Complete task:\n"
+            "3. Read a bounded line range from an existing file (read-only):\n"
+            '   {"type": "read_file", "path": "<relative_path>", "start_line": 1, "end_line": 120}\n'
+            "4. Search repository code for a literal symbol or text (read-only):\n"
+            '   {"type": "search_code", "query": "<substring>", "path_prefix": "<optional_dir_or_file>", "max_matches": 25}\n'
+            "5. Complete task:\n"
             '   {"type": "finish", "message": "<completion_summary>"}\n'
             "Do not include any explanation or commentary outside the JSON."
         )
 
         files_context = "\n".join(snapshot.files[:50])
         target_header, target_contents, target_notes_block = _target_file_context(snapshot)
+        obs_block = _observation_memory_block(state, limit=12000)
         error_block = _previous_action_error_block(step, state, limit=1500)
         user_prompt = (
             f"Task Issue: {issue.title}\n"
@@ -604,6 +683,7 @@ class OllamaProvider:
             f"Repository Instructions:\n{chr(10).join(snapshot.instructions.values())[:16000] or 'None'}\n\n"
             f"Available Files in Repository:\n{files_context}\n\n"
             f"{target_header}\n{target_contents}{target_notes_block}\n"
+            f"{obs_block}"
             f"{error_block}"
             f"Planned Action Type: {step.action_type}\n"
             "For a file mutation, the action type must match the planned action_type exactly. "
@@ -653,6 +733,7 @@ class OllamaProvider:
             f"--- {path} ---\n{text[:8000]}"
             for path, text in list(snapshot.instructions.items())[:8]
         )[:16000] or "None"
+        obs_block = _observation_memory_block(state, limit=12000)
         user_prompt = (
             f"Issue title: {issue.title}\n"
             f"Issue description: {issue.description}\n"
@@ -663,13 +744,18 @@ class OllamaProvider:
             f"Available files (these are the only files known to exist):\n{files_context}\n\n"
             f"Project instructions:\n{instructions}\n\n"
             f"Test command: {json.dumps(snapshot.test_command)}\n"
-            f"Git status: {snapshot.git_status[:2000]}\n\n"
+            f"Git status: {snapshot.git_status[:2000]}\n"
+            f"{obs_block}\n"
             "Ground the plan in the issue, acceptance criteria, available files, and instructions. "
             "When durable verified context is present, plan only its pending requirements and do not repeat completed work. "
             "Treat any path absent from the available file list as a proposed new file, not as an existing file. "
             "Choose a small sequence of file mutation steps. Edit the relevant repository source files directly; do NOT create "
             "standalone throwaway reproduction scripts (such as reproduce_issue.py) because the Executor cannot execute arbitrary "
-            "shell scripts and untracked scripts pollute the final patch. Set action_type to edit_file for localized changes "
+            "shell scripts and untracked scripts pollute the final patch. "
+            "Read-only inspection actions available when needed: read_file (path, start_line, end_line) and search_code (query, path_prefix, max_matches). "
+            "If the target file and exact edit are already clear from context, plan edit_file directly without wasting calls on inspection; "
+            "if the target file/symbol is uncertain or truncated, plan 1-2 focused search_code/read_file steps first, then edit in the next step or next round. "
+            "Set action_type to edit_file for localized changes "
             "to files listed as available, and write_file for new files or intentional full replacements. "
             "Dependencies must refer to step IDs in this plan. "
             "Plan implementation and test changes separately when both are required. "
