@@ -41,6 +41,22 @@ from .telemetry import TelemetryCollector
 _LLM_PROVIDERS = {"ollama", "gemini"}
 
 
+def _is_test_file_path(path: str) -> bool:
+    """Return True if ``path`` matches standard Python test path conventions."""
+    normalized = path.replace("\\", "/").strip().lstrip("./")
+    if not normalized:
+        return False
+    parts = [part.lower() for part in normalized.split("/") if part]
+    if any(part in {"test", "tests"} for part in parts):
+        return True
+    basename = parts[-1]
+    return (
+        basename.startswith("test_")
+        or basename.endswith("_test.py")
+        or basename == "conftest.py"
+    )
+
+
 def _provider_metadata(config: AgentConfig) -> dict[str, object]:
     metadata: dict[str, object] = {"provider": config.provider, "model": config.llm_model}
     if config.provider == "ollama":
@@ -524,6 +540,15 @@ class Orchestrator:
                 # Read-only inspection rounds intentionally defer mutation and test
                 # verification to a subsequent round; do not penalize consecutive failures.
                 state.transition(Lifecycle.BLOCKED)
+            elif (
+                all_steps_done
+                and verification.static_check_passed is not False
+                and verification.host_test_status == HostTestStatus.ENV_UNAVAILABLE
+            ):
+                # Host tests are unavailable; do not penalize consecutive identical failures
+                # so multi-round recovery (e.g., test-only edit guard) is governed by
+                # stagnation_rounds / max_rounds. Verification remains unverified (BLOCKED).
+                state.transition(Lifecycle.BLOCKED)
             elif not all_steps_done or not verification.verified:
                 if not all_steps_done:
                     obs.notes.append("Plan execution stopped before all steps were completed.")
@@ -832,7 +857,18 @@ class Orchestrator:
             made_progress = has_new_diff or new_unique_obs or newly_verified > 0
             stagnant_rounds = 0 if made_progress else (stagnant_rounds + 1)
 
-            has_any_workspace_edits = bool(self._workspace_changed_files())
+            changed_files = self._workspace_changed_files()
+            has_any_workspace_edits = bool(changed_files)
+            has_non_test_edits = any(not _is_test_file_path(p) for p in changed_files)
+            plan_expected_files = [
+                path
+                for step in (state.plan.steps if state.plan is not None else [])
+                for path in step.expected_files
+                if isinstance(path, str) and path.strip()
+            ]
+            plan_targets_only_tests = bool(plan_expected_files) and all(
+                _is_test_file_path(p) for p in plan_expected_files
+            )
             static_ok = verification.static_check_passed is not False
             finish_requested = bool(state.transient.get("finish_requested"))
             plan_done_or_finished = (
@@ -880,8 +916,21 @@ class Orchestrator:
                 and plan_done_or_finished
                 and host_status in {HostTestStatus.ENV_UNAVAILABLE, None}
             ):
-                progress.status = ProgressStatus.BLOCKED
-                trace.stop_reason = "env_unavailable_after_valid_edits"
+                if has_non_test_edits or plan_targets_only_tests:
+                    progress.status = ProgressStatus.BLOCKED
+                    trace.stop_reason = "env_unavailable_after_valid_edits"
+                elif stagnant_rounds >= 2:
+                    progress.status = ProgressStatus.BLOCKED
+                    trace.stop_reason = "stagnation"
+                elif contract.round_id < self.config.max_rounds:
+                    prior_round_feedback = (
+                        f"Only test files were modified ({', '.join(changed_files[:10])}); "
+                        "production source files still need to be patched to fix the issue."
+                    )
+                    trace.stop_reason = "continue_test_only_edits"
+                else:
+                    progress.status = ProgressStatus.BLOCKED
+                    trace.stop_reason = "env_unavailable_after_valid_edits"
             elif has_new_diff and not plan_done_or_finished:
                 prior_round_feedback = "Partial workspace edits were applied; continue with remaining changes."
                 trace.stop_reason = "continue_partial_progress"

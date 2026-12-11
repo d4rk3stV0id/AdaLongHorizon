@@ -13,7 +13,7 @@ import pytest
 
 from agent.benchmarks import swebench
 from agent.errors import ActionValidationError, LLMConnectionError, RepositoryError
-from agent.executor import Executor
+from agent.executor import Executor, _python_symbol_outline
 from agent.llm.base import LLMResponse
 from agent.llm.gemini import GeminiProvider
 from agent.llm.ollama import ACTION_RESPONSE_SCHEMA, OllamaProvider, action_response_schema
@@ -659,3 +659,123 @@ def test_replanning_normalizes_old_text_nearest_candidate_signatures(tmp_path: P
     assert "nearest candidate at line 215" in out1.detail
     assert controller.decide(out1, None) == ReplanDecisionKind.RETRY
     assert controller.decide(out2, None) == ReplanDecisionKind.REPLAN
+
+
+def test_python_symbol_outline_multi_window_excerpt_and_non_py_invariance(tmp_path: Path):
+    # 1. >24 KB Python file (vector.py-style): early __add__ + late _check_vector
+    top_lines = [
+        "class Vector:\n",
+        "    def __add__(self, other):\n",
+        "        other = _check_vector(other)\n",
+        "        return self\n",
+    ]
+    mid_lines = []
+    for idx in range(1, 550):
+        if idx % 50 == 0:
+            mid_lines.append(f"    def helper_{idx}(self, val):\n")
+            mid_lines.append(f"        return val + {idx}\n")
+        else:
+            mid_lines.append(f"    # filler padding line {idx:04d} padding padding padding\n")
+    bottom_lines = [
+        "\n",
+        "def _check_vector(other):\n",
+        "    if not isinstance(other, Vector):\n",
+        "        raise TypeError('A Vector must be supplied')\n",
+        "    return other\n",
+    ]
+    vector_src = "".join(top_lines + mid_lines + bottom_lines)
+    assert len(vector_src) > 24_000
+    (tmp_path / "vector.py").write_text(vector_src, encoding="utf-8")
+
+    # 2. >24 KB Python file (fields.py-style): tie-breaking favors early Field.__deepcopy__ over MultiValueField.__deepcopy__
+    field_lines = [
+        "class Field:\n",
+        "    def __deepcopy__(self, memo):\n",
+        "        return self\n",
+    ]
+    field_lines.extend(f"# padding line {idx:04d} padding padding padding padding\n" for idx in range(550))
+    field_lines.extend([
+        "class MultiValueField(Field):\n",
+        "    def __deepcopy__(self, memo):\n",
+        "        return super().__deepcopy__(memo)\n",
+    ])
+    fields_src = "".join(field_lines)
+    assert len(fields_src) > 24_000
+    (tmp_path / "fields.py").write_text(fields_src, encoding="utf-8")
+
+    # 3. <= 12,000-char .py file and >12,000-char .txt file
+    small_py = "def small_fn(x):\n    return x + 1\n"
+    (tmp_path / "small.py").write_text(small_py, encoding="utf-8")
+    large_txt = "".join(f"plain text line {idx:04d} padding padding padding\n" for idx in range(450))
+    assert len(large_txt) > 12_000
+    (tmp_path / "notes.txt").write_text(large_txt, encoding="utf-8")
+
+    repo = RepositoryAdapter(tmp_path)
+
+    class CaptureProvider:
+        def __init__(self):
+            self.snaps: list[RepositorySnapshot] = []
+
+        def propose_action(self, issue_arg, step_arg, snap_arg, state_arg):
+            self.snaps.append(snap_arg)
+            return {"type": "finish", "message": "done"}
+
+    cap = CaptureProvider()
+
+    # Check vector.py multi-window + outline
+    issue_vec = IssueSpec("Fix Vector.__add__", "Update __add__ and _check_vector in vector.py")
+    step_vec = PlanStep("s1", "Edit Vector.__add__", expected_files=["vector.py"], action_type="edit_file")
+    state_vec = TaskState(issue_vec, plan=Plan(issue_vec.issue_id, [step_vec]), budget=BudgetLedger(max_token_estimate=200_000))
+    Executor(repo, cap).execute_next(state_vec, repo.inspect(), ObservationBundle(state_vec.task_id))
+    vec_excerpt = cap.snaps[-1].target_file_contents["vector.py"]
+    assert len(vec_excerpt) <= 12_000
+    assert vec_excerpt.startswith("# [EXCERPT: lines ")
+    assert "# --- File symbol outline (1-based lines; use read_file for omitted ranges) ---" in vec_excerpt
+    assert "# L1-" in vec_excerpt and "class Vector" in vec_excerpt
+    assert "def __add__(self, other)" in vec_excerpt
+    assert "def _check_vector(other)" in vec_excerpt
+    assert "\n    def __add__(self, other):\n" in vec_excerpt
+    assert "\ndef _check_vector(other):\n" in vec_excerpt
+    assert "# ... [lines " in vec_excerpt
+    assert "\n2: " not in vec_excerpt and "\n1: " not in vec_excerpt
+
+    # Check adaptive tier-0 == compact invariance with truncated .py excerpt
+    snap_vec = cap.snaps[-1]
+    c_state = TaskState(issue_vec)
+    c_state.transient["context_mode"] = "compact"
+    a_state = TaskState(issue_vec)
+    a_state.transient["context_mode"] = "adaptive"
+    a_state.transient["adaptive_tier"] = 0
+    assert OllamaProvider.build_action_messages(issue_vec, step_vec, snap_vec, c_state) == (
+        OllamaProvider.build_action_messages(issue_vec, step_vec, snap_vec, a_state)
+    )
+
+    # Check fields.py favors earlier Field.__deepcopy__
+    issue_fld = IssueSpec("Fix __deepcopy__", "Copy error_messages in __deepcopy__")
+    step_fld = PlanStep("s1", "Edit __deepcopy__", expected_files=["fields.py"], action_type="edit_file")
+    state_fld = TaskState(issue_fld, plan=Plan(issue_fld.issue_id, [step_fld]), budget=BudgetLedger(max_token_estimate=200_000))
+    Executor(repo, cap).execute_next(state_fld, repo.inspect(), ObservationBundle(state_fld.task_id))
+    fld_excerpt = cap.snaps[-1].target_file_contents["fields.py"]
+    assert len(fld_excerpt) <= 12_000
+    assert "class Field:\n    def __deepcopy__(self, memo):" in fld_excerpt
+
+    # Check small .py unchanged (no outline) and >12k .txt has no Python outline
+    step_small = PlanStep("s1", "Edit small.py", expected_files=["small.py"], action_type="edit_file")
+    state_small = TaskState(IssueSpec("Small", "Edit small"), plan=Plan("id1", [step_small]), budget=BudgetLedger(max_token_estimate=200_000))
+    Executor(repo, cap).execute_next(state_small, repo.inspect(), ObservationBundle(state_small.task_id))
+    assert cap.snaps[-1].target_file_contents["small.py"] == small_py
+    assert "File symbol outline" not in cap.snaps[-1].target_file_contents["small.py"]
+
+    step_txt = PlanStep("s1", "Edit notes.txt", expected_files=["notes.txt"], action_type="edit_file")
+    state_txt = TaskState(IssueSpec("Txt", "Edit line 0400"), plan=Plan("id2", [step_txt]), budget=BudgetLedger(max_token_estimate=200_000))
+    Executor(repo, cap).execute_next(state_txt, repo.inspect(), ObservationBundle(state_txt.task_id))
+    txt_excerpt = cap.snaps[-1].target_file_contents["notes.txt"]
+    assert len(txt_excerpt) <= 12_000
+    assert "File symbol outline" not in txt_excerpt
+
+    # SyntaxError fallback still produces a bounded 1-based outline
+    broken_py = "class Broken:\n    def ok(self):\n        pass\ndef bad(\n"
+    fallback_outline = _python_symbol_outline(broken_py, max_chars=400)
+    assert "# L1: class Broken" in fallback_outline
+    assert "#   L2: def ok(self)" in fallback_outline
+    assert len(fallback_outline) <= 400

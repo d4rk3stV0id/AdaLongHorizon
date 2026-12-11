@@ -25,7 +25,7 @@ from agent.models import (
     TaskState,
     ToolResult,
 )
-from agent.orchestrator import Orchestrator
+from agent.orchestrator import Orchestrator, _is_test_file_path
 from agent.replanning import ReplanningController
 from agent.state.progress import ProgressStatus
 from agent.tools.repository import RepositoryAdapter
@@ -713,3 +713,166 @@ def test_precollection_pytest_crash_classified_as_env_unavailable_and_unverified
     assert verification.host_test_status == HostTestStatus.ENV_UNAVAILABLE
     assert verification.verified is False
     assert verification.status == VerificationStatus.REJECTED
+
+
+def test_is_test_file_path_and_test_only_edit_guard_under_env_unavailable(git_repo: Path):
+    assert _is_test_file_path("astropy/coordinates/tests/test_sky_coord.py") is True
+    assert _is_test_file_path("pkg/test/helpers.py") is True
+    assert _is_test_file_path("foo_test.py") is True
+    assert _is_test_file_path("conftest.py") is True
+    assert _is_test_file_path("astropy/coordinates/sky_coordinate.py") is False
+    assert _is_test_file_path("src/mod.py") is False
+
+    # 1. Test-only edit on R1 while plan expects production source file continues to R2;
+    #    R2 edits production file -> fast-exits env_unavailable_after_valid_edits, verified=False.
+    _init_repo(git_repo, {
+        "astropy/coordinates/sky_coordinate.py": "def resolve_attr(x):\n    return x\n",
+        "astropy/coordinates/tests/test_sky_coord.py": "def test_attr():\n    assert True\n",
+    })
+
+    seen_plan_prompts: list[str] = []
+
+    class TestOnlyThenSourceProvider:
+        def __init__(self):
+            self.round_idx = 0
+
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            self.round_idx += 1
+            seen_plan_prompts.append(OllamaProvider.build_plan_messages(issue, snapshot, state, budget)[1]["content"])
+            if self.round_idx == 1:
+                return {"steps": [
+                    {
+                        "step_id": "edit-test",
+                        "objective": "Add regression test",
+                        "dependencies": [],
+                        "expected_files": ["astropy/coordinates/tests/test_sky_coord.py"],
+                        "action_type": "edit_file",
+                        "acceptance_checks": ["test added"],
+                        "risk_level": "low",
+                        "estimated_cost": 1,
+                    },
+                    {
+                        "step_id": "edit-src",
+                        "objective": "Placeholder step",
+                        "dependencies": [],
+                        "expected_files": ["astropy/coordinates/sky_coordinate.py"],
+                        "action_type": "read_file",
+                        "acceptance_checks": ["read"],
+                        "risk_level": "low",
+                        "estimated_cost": 1,
+                    },
+                ]}
+            return {"steps": [{
+                "step_id": "fix-src",
+                "objective": "Fix sky_coordinate.py",
+                "dependencies": [],
+                "expected_files": ["astropy/coordinates/sky_coordinate.py"],
+                "action_type": "edit_file",
+                "acceptance_checks": ["fixed"],
+                "risk_level": "low",
+                "estimated_cost": 1,
+            }]}
+
+        def propose_action(self, issue, step, snapshot, state):
+            if step.action_type == "read_file":
+                return {"type": "read_file", "path": "astropy/coordinates/sky_coordinate.py", "start_line": 1, "end_line": 5}
+            if step.step_id == "edit-test":
+                return {
+                    "type": "edit_file",
+                    "path": "astropy/coordinates/tests/test_sky_coord.py",
+                    "edits": [{"old_text": "    assert True", "new_text": "    assert 1 == 1"}],
+                }
+            return {
+                "type": "edit_file",
+                "path": "astropy/coordinates/sky_coordinate.py",
+                "edits": [{"old_text": "    return x", "new_text": "    return x + 1"}],
+            }
+
+    orch = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama", max_rounds=5), TestOnlyThenSourceProvider())
+    orch.repository.run_command = lambda args, timeout=None: ToolResult(
+        "run_command", False, stderr="ModuleNotFoundError: No module named 'erfa'", exit_code=2,
+    )
+    progress, rounds = orch.run_persistent(IssueSpec("Fix SkyCoord", "Fix sky_coordinate.py", ["works"]))
+    assert len(rounds) == 2
+    assert progress.rounds[0].stop_reason == "continue_test_only_edits"
+    assert rounds[0][1].audit_result.verified is False
+    assert "Only test files were modified" in seen_plan_prompts[1]
+    assert progress.rounds[1].stop_reason == "env_unavailable_after_valid_edits"
+    assert rounds[1][1].audit_result.verified is False
+    assert progress.status == ProgressStatus.BLOCKED
+
+    # 2. Plan targeting ONLY test files still fast-exits on R1
+    class OnlyTestPlanProvider:
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            return {"steps": [{
+                "step_id": "t1",
+                "objective": "Update test only",
+                "dependencies": [],
+                "expected_files": ["astropy/coordinates/tests/test_sky_coord.py"],
+                "action_type": "edit_file",
+                "acceptance_checks": ["updated"],
+                "risk_level": "low",
+                "estimated_cost": 1,
+            }]}
+
+        def propose_action(self, issue, step, snapshot, state):
+            return {
+                "type": "edit_file",
+                "path": "astropy/coordinates/tests/test_sky_coord.py",
+                "edits": [{"old_text": "    assert 1 == 1", "new_text": "    assert 2 == 2"}],
+            }
+
+    orch_tests_only = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama", max_rounds=5), OnlyTestPlanProvider())
+    orch_tests_only.repository.run_command = lambda args, timeout=None: ToolResult(
+        "run_command", False, stderr="ModuleNotFoundError: No module named 'erfa'", exit_code=2,
+    )
+    prog_to, rounds_to = orch_tests_only.run_persistent(IssueSpec("Test update", "Update test file", ["ok"]))
+    assert len(rounds_to) == 1
+    assert prog_to.rounds[0].stop_reason == "env_unavailable_after_valid_edits"
+
+    # 3. Repeated test-only rounds with no new diff progress trip the 2-round stagnation guard
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    subprocess.run(["git", "commit", "-m", "clean-before-stagnation"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+    class StuckTestOnlyProvider:
+        def __init__(self):
+            self.r = 0
+
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            self.r += 1
+            expected = (
+                ["astropy/coordinates/tests/test_sky_coord.py", "astropy/coordinates/sky_coordinate.py"]
+                if self.r == 1
+                else ["astropy/coordinates/sky_coordinate.py"]
+            )
+            return {"steps": [{
+                "step_id": f"loop-{self.r}",
+                "objective": "Modify sky_coordinate.py or test",
+                "dependencies": [],
+                "expected_files": expected,
+                "action_type": "edit_file",
+                "acceptance_checks": ["fixed"],
+                "risk_level": "low",
+                "estimated_cost": 1,
+            }]}
+
+        def propose_action(self, issue, step, snapshot, state):
+            if self.r == 1:
+                return {
+                    "type": "edit_file",
+                    "path": "astropy/coordinates/tests/test_sky_coord.py",
+                    "edits": [{"old_text": "    assert 2 == 2", "new_text": "    assert 3 == 3"}],
+                }
+            return {"type": "finish", "message": "nothing else"}
+
+    orch_stag = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama", max_rounds=6), StuckTestOnlyProvider())
+    orch_stag.repository.run_command = lambda args, timeout=None: ToolResult(
+        "run_command", False, stderr="ModuleNotFoundError: No module named 'erfa'", exit_code=2,
+    )
+    prog_stag, rounds_stag = orch_stag.run_persistent(IssueSpec("Stuck", "Still test-only", ["ok"]))
+    assert len(rounds_stag) == 3
+    assert len(rounds_stag) < 6
+    assert prog_stag.rounds[0].stop_reason == "continue_test_only_edits"
+    assert prog_stag.rounds[1].stop_reason == "continue_test_only_edits"
+    assert prog_stag.rounds[-1].stop_reason == "stagnation"
+    assert prog_stag.status == ProgressStatus.BLOCKED
