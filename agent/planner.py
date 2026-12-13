@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import MISSING, asdict, fields, is_dataclass, replace
 from enum import Enum
+from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
 
 from .llm.base import LLMProvider, LLMResponse
@@ -55,7 +56,7 @@ def _dataclass_schema(model: type, excluded: set[str] | None = None) -> dict[str
     }
 
 
-def plan_response_schema() -> dict[str, Any]:
+def plan_response_schema(max_steps: int | None = None) -> dict[str, Any]:
     """Return the proposal subset of Plan/PlanStep, leaving runtime fields local."""
     step_schema = _dataclass_schema(
         PlanStep, excluded={"status", "attempts", "evidence_refs", "requirement_ids", "completion_conditions", "constraints"},
@@ -73,6 +74,8 @@ def plan_response_schema() -> dict[str, Any]:
         Plan, excluded={"issue_id", "created_at", "plan_id", "version", "objective", "requirement_ids", "revision_reason", "parent_plan_id"},
     )
     plan_schema["properties"]["steps"]["items"] = step_schema
+    if max_steps is not None and not isinstance(max_steps, bool) and max_steps >= 1:
+        plan_schema["properties"]["steps"]["maxItems"] = max_steps
     plan_schema["required"] = ["steps"]
     return plan_schema
 
@@ -80,8 +83,11 @@ def plan_response_schema() -> dict[str, Any]:
 class Planner:
     """Use an injected provider when present; otherwise preserve the deterministic baseline."""
 
-    def __init__(self, provider: LLMProvider | None = None):
+    def __init__(self, provider: LLMProvider | None = None, *, context_mode: str = "baseline"):
+        if context_mode not in {"baseline", "compact", "adaptive"}:
+            raise ValueError("context_mode must be 'baseline', 'compact', or 'adaptive'")
         self.provider = provider
+        self.context_mode = context_mode
 
     def create_plan(
         self,
@@ -92,6 +98,24 @@ class Planner:
         persistent_state: PersistentTaskState | None = None,
         contract: BoundedExecutionContract | None = None,
     ) -> Plan:
+        state.transient["context_mode"] = self.context_mode
+        if int(state.transient.get("round_index", 1)) <= 1:
+            state.transient.pop("prior_round_diff_summary", None)
+        if state.plan is not None:
+            state.transient["active_target_files"] = sorted({
+                path for step in state.plan.steps for path in step.expected_files
+            })
+        if self.context_mode == "adaptive":
+            from .context import resolve_adaptive_context_tier
+            tier, reason = resolve_adaptive_context_tier(
+                state.budget.actual_tokens + state.budget.estimated_tokens,
+                state.budget.max_token_estimate,
+                int(state.transient.get("round_index", 1)),
+                int(state.transient.get("replan_count", 0)),
+                bool(state.transient.get("last_verification_failed", False)),
+            )
+            state.transient.update(adaptive_tier=tier, adaptive_reason=reason)
+            state.transient.setdefault("adaptive_tiers_used", []).append(tier)
         if contract is not None:
             state.transient["persistent_context"] = contract.planner_context()
         elif persistent_state is not None:
@@ -183,7 +207,7 @@ class Planner:
     ) -> Plan:
         bounded_snapshot = replace(
             snapshot,
-            files=snapshot.files[:100],
+            files=snapshot.files,
             instructions={k: v[:8000] for k, v in list(snapshot.instructions.items())[:8]},
             git_status=snapshot.git_status[:2000],
             baseline_status=snapshot.baseline_status[:2000],
@@ -194,11 +218,14 @@ class Planner:
             description=issue.description[:4000],
             acceptance_criteria=[item[:500] for item in issue.acceptance_criteria[:20]],
         )
-        schema = plan_response_schema()
+        remaining_llm_after = max(0, budget.max_llm_calls - budget.llm_calls - 1)
+        remaining_tools_for_steps = max(0, budget.max_tool_actions - budget.tool_actions - 1)
+        max_steps = max(1, min(remaining_llm_after, remaining_tools_for_steps))
+        schema = plan_response_schema(max_steps=max_steps)
         estimate = max(1, len(json.dumps({
             "issue": bounded_issue.__dict__,
             "snapshot": {
-                "files": bounded_snapshot.files,
+                "files": bounded_snapshot.files[:100],
                 "instructions": bounded_snapshot.instructions,
                 "test_command": bounded_snapshot.test_command,
                 "git_status": bounded_snapshot.git_status,
@@ -216,19 +243,28 @@ class Planner:
                 bounded_issue, bounded_snapshot, state, budget, schema,
             )
         except Exception as exc:
-            self._append_usage(state, {
+            failed_usage = {
                 "purpose": "planning", "success": False,
                 "estimated_tokens": estimate, "error": f"{type(exc).__name__}: {exc}",
-            })
+            }
+            diagnostics = getattr(exc, "provider_diagnostics", None)
+            if isinstance(diagnostics, dict):
+                # Gemini's adapter has already scrubbed prompt and credential values.
+                failed_usage["provider_diagnostics"] = diagnostics
+            self._append_usage(state, failed_usage)
             raise
 
         usage: dict[str, Any] = {
-            "purpose": "planning", "success": True,
+            "purpose": "planning", "role": "planner", "stage": "planning", "success": True,
             "provider": getattr(response, "provider", type(self.provider).__name__),
             "model": getattr(response, "model", ""),
+            "thinking": getattr(self.provider, "thinking_level", getattr(self.provider, "think", None)),
         }
         if isinstance(response, LLMResponse):
             usage["latency_ms"] = response.duration_ms
+            usage["latency_source"] = response.duration_source
+            usage["effective_thinking"] = response.effective_thinking
+            usage["reasoning_config"] = response.reasoning_config
             usage["usage_available"] = response.usage_available
             if response.usage_available:
                 usage.update({
@@ -261,7 +297,7 @@ class Planner:
 
         try:
             plan = self._parse_plan_response(issue, response)
-            errors = plan.validate()
+            errors = plan.validate(existing_files=self._existing_snapshot_files(plan, snapshot))
             if errors:
                 raise PlanValidationError("Invalid generated plan: " + "; ".join(errors))
             self._validate_budget_feasibility(plan, budget)
@@ -271,6 +307,32 @@ class Planner:
             self._mark_plan_invalid(state, str(exc))
             raise
         return plan
+
+    @staticmethod
+    def _existing_snapshot_files(plan: Plan, snapshot: RepositorySnapshot) -> set[str]:
+        """Return known existing repository paths, checking disk when snapshot hit its cap."""
+        existing = set(snapshot.files)
+        if len(snapshot.files) >= 2500 and snapshot.root:
+            try:
+                root_resolved = Path(snapshot.root).resolve(strict=True)
+            except OSError:
+                return existing
+            for step in plan.steps:
+                if step.action_type != "write_file" or not isinstance(step.expected_files, list):
+                    continue
+                for rel in step.expected_files:
+                    if not isinstance(rel, str) or not rel.strip():
+                        continue
+                    rel_path = Path(rel)
+                    if rel_path.is_absolute() or ".." in rel_path.parts:
+                        continue
+                    try:
+                        candidate = (root_resolved / rel_path).resolve()
+                        if candidate.is_relative_to(root_resolved) and candidate.is_file():
+                            existing.add(candidate.relative_to(root_resolved).as_posix())
+                    except OSError:
+                        continue
+        return existing
 
     @staticmethod
     def _parse_plan_response(issue: IssueSpec, response: LLMResponse | dict | Plan) -> Plan:

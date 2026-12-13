@@ -1,7 +1,6 @@
 # Python
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 *.egg-info/
 dist/
 build/
@@ -9,22 +8,59 @@ build/
 
 # Virtual environments
 .venv/
+.venv-*/
 venv/
+ENV/
+env/
 
 # Test/cache/diagnostics
+.pytest_cache/
+.pytest_tmp*/
 .pytest*/
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
 .agent-state/
-artifacts/
+
+# AdaLongHorizon generated local artifacts
+.ada_artifacts/
+
+# Downloaded dataset and provider caches
+.hf-cache/
+.m7a_hf_cache_*/
+
+# Generated run and workspace outputs
+.m7-runs/
+.m7a-validation-run/
+.m7a_validation_workspaces/
+ollama-m7a-e2e-*/
+ada-gemini-planning-*/
+ada-ollama-planning-*/
+logs/run_evaluation/
+gold.m7a-gold-smoke-01.json
+
+# Local credentials and environment files
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Keep ordinary project files visible; only ignore local IDE state.
+.vscode/settings.json
+.idea/workspace.xml
+.idea/shelf/
+.idea/httpRequests/
 
 # Disposable demo workspaces
 ada-*-demo-*/
 ada-*-demo*
 ada-demo-*/
 
-
-# IDE
-.vscode/
-.idea/
 
 # Sensitive / non-repo docs
 temp_docs/

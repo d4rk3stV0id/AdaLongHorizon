@@ -1,7 +1,11 @@
 from pathlib import Path
 
+from agent.errors import BudgetExceeded
 from agent.manager import BoundedExecutionContract
-from agent.models import AgentConfig, ExecutionRecord, Plan, PlanStep, TaskState, ToolResult
+from agent.models import (
+    AgentConfig, ExecutionOutcomeKind, ExecutionRecord, InvalidationReason,
+    Plan, PlanStep, TaskState, ToolResult,
+)
 from agent.replanning import ReplanDecisionKind, ReplanningController
 from agent.tools.repository import RepositoryAdapter
 from agent.verifier import AssessmentStatus, Verifier
@@ -50,6 +54,37 @@ def test_timeout_with_absent_postcondition_retries_once_when_safe(tmp_path: Path
     assert assessment.status == AssessmentStatus.NOT_ACHIEVED
     assert controller.decide(outcome, assessment) == ReplanDecisionKind.RETRY
     assert controller.decide(outcome, assessment) == ReplanDecisionKind.REPLAN
+
+
+def test_budget_word_in_unrelated_exception_is_not_budget_exhaustion(tmp_path: Path):
+    controller = ReplanningController(AgentConfig(workspace=str(tmp_path)), Verifier())
+
+    outcome = controller.classify(None, error=RuntimeError("budget parser failed"))
+
+    assert outcome.kind == ExecutionOutcomeKind.OPERATION_BLOCKED
+    assert outcome.reason == InvalidationReason.UNAVAILABLE_OPERATION
+
+
+def test_budget_exception_is_a_terminal_budget_blocker(tmp_path: Path):
+    controller = ReplanningController(AgentConfig(workspace=str(tmp_path)), Verifier())
+
+    outcome = controller.classify(None, error=BudgetExceeded("tokens exhausted", dimension="tokens"))
+
+    assert outcome.kind == ExecutionOutcomeKind.TERMINAL_BLOCKER
+    assert outcome.reason == InvalidationReason.BUDGET_EXHAUSTED
+
+
+def test_edit_text_mismatch_invalidates_plan_instead_of_missing_resource(tmp_path: Path):
+    controller = ReplanningController(AgentConfig(workspace=str(tmp_path)), Verifier())
+    record = ExecutionRecord(
+        "S1", ["target.py"], {"type": "edit_file", "path": "target.py"}, None,
+        ToolResult("edit_file", False, stderr="edit 0 old_text was not found in target file"),
+    )
+
+    outcome = controller.classify(record)
+
+    assert outcome.kind == ExecutionOutcomeKind.PLAN_INVALIDATED
+    assert outcome.reason == InvalidationReason.CONTRADICTED_ASSUMPTION
 
 
 def test_candidate_rejects_completed_or_equivalent_strategy(tmp_path: Path):

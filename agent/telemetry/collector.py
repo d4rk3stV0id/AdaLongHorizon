@@ -115,6 +115,15 @@ class TelemetryCollector:
             return None
         return summary
 
+    def update_metadata(self, metadata: dict[str, Any]) -> None:
+        """Merge final run metadata into the manifest without affecting callers."""
+        if self.incomplete:
+            return
+        try:
+            self._write_manifest(metadata)
+        except Exception as exc:
+            self._fail(exc)
+
     def _fail(self, exc: Exception) -> None:
         self.incomplete = True
         self.errors.append(f"{type(exc).__name__}: {exc}")

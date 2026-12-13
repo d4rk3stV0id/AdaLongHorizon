@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import ast
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
+import re
 from typing import Any
 
 from .executor import Action
 from .errors import RepositoryError
-from .models import ExecutionRecord, PLAN_ACTION_TYPES, ToolResult
-from .tools.repository import RepositoryAdapter
+from .models import (
+    ExecutionRecord, MUTATION_ACTION_TYPES, PLAN_ACTION_TYPES,
+    READ_ONLY_ACTION_TYPES, ToolResult,
+)
+from .tools.repository import RepositoryAdapter, apply_text_edits
 
 
 class VerificationStatus(StrEnum):
@@ -17,10 +22,23 @@ class VerificationStatus(StrEnum):
     REJECTED = "rejected"
 
 
+class HostTestStatus(StrEnum):
+    PASSED = "passed"
+    TEST_FAILED = "test_failed"
+    ENV_UNAVAILABLE = "env_unavailable"
+
+
 class AssessmentStatus(StrEnum):
     ACHIEVED = "achieved"
     NOT_ACHIEVED = "not_achieved"
     INDETERMINATE = "indeterminate"
+
+
+@dataclass(frozen=True)
+class StaticSyntaxCheckResult:
+    passed: bool
+    checked_files: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -37,6 +55,9 @@ class VerificationResult:
     checks: list[VerificationCheck] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
     evidence: list[dict[str, Any]] = field(default_factory=list)
+    host_test_status: HostTestStatus | None = None
+    static_check_passed: bool | None = None
+    syntax_errors: list[str] = field(default_factory=list)
 
     @property
     def verified(self) -> bool:
@@ -46,6 +67,9 @@ class VerificationResult:
         return {
             "status": self.status.value,
             "verified": self.verified,
+            "host_test_status": self.host_test_status.value if self.host_test_status is not None else None,
+            "static_check_passed": self.static_check_passed,
+            "syntax_errors": list(self.syntax_errors),
             "checks": [asdict(check) for check in self.checks],
             "failures": list(self.failures),
             "evidence": list(self.evidence),
@@ -64,11 +88,89 @@ class IntermediateAssessment:
 class Verifier:
     """Compare the observed repository with validated actions and test results."""
 
+    _ENV_UNAVAILABLE_MARKERS = (
+        "modulenotfounderror",
+        "no module named",
+        "dll load failed",
+        "cannot open shared object file",
+        "filenotfounderror",
+        "winerror 2",
+        "is not recognized as an internal or external command",
+        "command not found",
+        "collected 0 items",
+        "no tests ran",
+    )
+
+    @staticmethod
+    def check_python_syntax(
+        repository: RepositoryAdapter,
+        paths: list[str] | None = None,
+    ) -> StaticSyntaxCheckResult:
+        """Parse modified Python files with ``ast.parse`` and report exact SyntaxErrors."""
+        candidates = list(paths) if paths is not None else repository.changed_files()
+        checked: list[str] = []
+        errors: list[str] = []
+        for raw_path in sorted(dict.fromkeys(candidates)):
+            rel = str(raw_path).replace("\\", "/")
+            if not rel.endswith(".py"):
+                continue
+            try:
+                resolved = repository._path(rel)
+            except RepositoryError:
+                continue
+            if not resolved.is_file():
+                continue
+            checked.append(rel)
+            try:
+                source = repository.read_file(rel)
+                ast.parse(source, filename=rel)
+            except SyntaxError as exc:
+                errors.append(f"{rel}:{exc.lineno or 1}: SyntaxError: {exc.msg}")
+            except (RepositoryError, UnicodeError, OSError) as exc:
+                errors.append(f"{rel}:1: ReadError: {exc}")
+        return StaticSyntaxCheckResult(passed=not errors, checked_files=checked, errors=errors)
+
+    @classmethod
+    def classify_host_test_result(cls, test_result: ToolResult | None) -> HostTestStatus:
+        """Distinguish passing tests, real test failures, and unavailable host environments."""
+        if not isinstance(test_result, ToolResult) or test_result.operation != "run_command":
+            return HostTestStatus.ENV_UNAVAILABLE
+        if test_result.success and test_result.exit_code == 0:
+            return HostTestStatus.PASSED
+        combined = f"{test_result.stdout}\n{test_result.stderr}".lower()
+        has_real_test_failure = bool(
+            re.search(r"\b\d+\s+failed\b", combined) or "=== failures ===" in combined
+        )
+        if test_result.exit_code in {3, 4, 5} and not has_real_test_failure:
+            return HostTestStatus.ENV_UNAVAILABLE
+        if test_result.timed_out and not has_real_test_failure:
+            return HostTestStatus.ENV_UNAVAILABLE
+        if not has_real_test_failure and (
+            any(marker in combined for marker in cls._ENV_UNAVAILABLE_MARKERS)
+            or "importerror" in combined
+            or "error collecting" in combined
+        ):
+            return HostTestStatus.ENV_UNAVAILABLE
+        has_test_session_evidence = bool(
+            has_real_test_failure
+            or "test session starts" in combined
+            or re.search(r"\bcollected\s+[1-9]\d*\s+item", combined)
+            or re.search(r"\b\d+\s+passed\b", combined)
+            or re.search(r"\b\d+\s+error(?:s)?\b", combined)
+            or "=== errors ===" in combined
+            or "failed (" in combined
+            or re.search(r"\bran\s+\d+\s+test", combined)
+        )
+        if not has_test_session_evidence:
+            return HostTestStatus.ENV_UNAVAILABLE
+        return HostTestStatus.TEST_FAILED
+
     def verify(
         self,
         repository: RepositoryAdapter,
         execution_records: list[ExecutionRecord],
         test_result: ToolResult | None,
+        has_prior_verified_mutation: bool = False,
     ) -> VerificationResult:
         checks: list[VerificationCheck] = []
         failures: list[str] = []
@@ -81,15 +183,40 @@ class Verifier:
             if not passed:
                 failures.append(f"{name}: {detail}")
 
-        valid_records = isinstance(execution_records, list) and any(
-            isinstance(record, ExecutionRecord) and record.active for record in execution_records
+        current_round_count = sum(
+            isinstance(record, ExecutionRecord)
+            and record.active
+            and isinstance(record.action, dict)
+            and record.action.get("type") in MUTATION_ACTION_TYPES
+            for record in execution_records
+        ) if isinstance(execution_records, list) else 0
+        tests_passed = (
+            isinstance(test_result, ToolResult)
+            and test_result.operation == "run_command"
+            and test_result.success
+            and test_result.exit_code == 0
         )
+        prior_provenance_applies = (
+            isinstance(execution_records, list)
+            and current_round_count == 0
+            and has_prior_verified_mutation is True
+            and tests_passed
+        )
+        valid_records = isinstance(execution_records, list) and current_round_count > 0
         record_check(
-            "execution_records_present", valid_records,
-            "at least one executed file mutation is required" if not valid_records else "execution records were provided",
-            count=len(execution_records) if isinstance(execution_records, list) else None,
+            "execution_records_present", valid_records or prior_provenance_applies,
+            "at least one executed file mutation or eligible prior verified mutation is required"
+            if not (valid_records or prior_provenance_applies) else (
+                "execution records were provided" if valid_records
+                else "prior verified mutation provenance and current passing tests were provided"
+            ),
+            count=current_round_count,
+            current_round_count=current_round_count,
+            prior_verified_mutation=bool(has_prior_verified_mutation),
+            prior_provenance_applies=prior_provenance_applies,
         )
 
+        mutated_py_paths: set[str] = set()
         if isinstance(execution_records, list):
             for index, record in enumerate(execution_records):
                 if not isinstance(record, ExecutionRecord):
@@ -113,7 +240,7 @@ class Verifier:
                 supported = action.type in PLAN_ACTION_TYPES
                 record_check(
                     f"execution_record_{index}_action_supported", supported,
-                    "action is not a supported file mutation" if not supported else "action is supported",
+                    "action is not a supported plan operation" if not supported else "action is supported",
                     action_type=action.type,
                     step_id=record.step_id,
                 )
@@ -136,6 +263,20 @@ class Verifier:
                     success=result.success if result_valid else None,
                     stderr=result.stderr[-500:] if result_valid else None,
                 )
+
+                if action.type in READ_ONLY_ACTION_TYPES:
+                    record_check(
+                        f"execution_record_{index}_read_only_inspection",
+                        result_matches and execution_succeeded,
+                        "read-only inspection completed" if (result_matches and execution_succeeded)
+                        else "read-only inspection failed",
+                        action_type=action.type,
+                        target=action.path or action.query,
+                    )
+                    continue
+
+                if action.path and action.path.replace("\\", "/").endswith(".py"):
+                    mutated_py_paths.add(action.path.replace("\\", "/"))
 
                 expected_files_valid = (
                     isinstance(record.expected_files, list)
@@ -198,19 +339,50 @@ class Verifier:
                         expected_bytes=(len(expected_content.encode("utf-8")) if expected_content is not None else None),
                     )
 
+        for changed_path in repository.changed_files():
+            if changed_path.endswith(".py"):
+                mutated_py_paths.add(changed_path)
+        static_check = self.check_python_syntax(repository, sorted(mutated_py_paths))
+        static_check_passed: bool | None = (
+            static_check.passed if static_check.checked_files else None
+        )
+        if static_check.checked_files:
+            record_check(
+                "python_syntax_valid",
+                static_check.passed,
+                "modified Python files parsed cleanly"
+                if static_check.passed
+                else "; ".join(static_check.errors),
+                checked_files=static_check.checked_files,
+                errors=static_check.errors,
+            )
+
+        host_test_status = self.classify_host_test_result(test_result) if test_result is not None else None
         tests_valid = isinstance(test_result, ToolResult) and test_result.operation == "run_command"
-        tests_passed = tests_valid and test_result.success and test_result.exit_code == 0
         record_check(
             "relevant_tests_passed", tests_passed,
             "test command result is missing, malformed, or unsuccessful" if not tests_passed else "test command succeeded",
             operation=test_result.operation if isinstance(test_result, ToolResult) else None,
             exit_code=test_result.exit_code if isinstance(test_result, ToolResult) else None,
+            host_test_status=host_test_status.value if host_test_status is not None else None,
             stdout=(test_result.stdout[-1000:] if isinstance(test_result, ToolResult) else None),
             stderr=(test_result.stderr[-1000:] if isinstance(test_result, ToolResult) else None),
         )
 
-        status = VerificationStatus.REJECTED if failures else VerificationStatus.VERIFIED
-        return VerificationResult(status, checks, failures, evidence)
+        status = (
+            VerificationStatus.VERIFIED
+            if not failures and tests_passed and static_check.passed
+            else VerificationStatus.REJECTED
+        )
+        return VerificationResult(
+            status,
+            checks,
+            failures,
+            evidence,
+            host_test_status=host_test_status,
+            static_check_passed=static_check_passed,
+            syntax_errors=list(static_check.errors),
+        )
 
     def assess_execution_record(
         self, repository: RepositoryAdapter, record: ExecutionRecord | None,
@@ -222,7 +394,16 @@ class Verifier:
             action = Action.validate(record.action)
         except (AttributeError, TypeError, ValueError) as exc:
             return IntermediateAssessment(AssessmentStatus.INDETERMINATE, detail=f"action is malformed: {exc}")
-        if action.type not in PLAN_ACTION_TYPES or not action.path:
+        if action.type in READ_ONLY_ACTION_TYPES:
+            passed = isinstance(record.tool_result, ToolResult) and record.tool_result.operation == action.type and record.tool_result.success
+            return IntermediateAssessment(
+                AssessmentStatus.ACHIEVED if passed else AssessmentStatus.NOT_ACHIEVED,
+                [VerificationCheck("intermediate_read_only_inspection", passed,
+                                   "read-only inspection succeeded" if passed else "read-only inspection failed",
+                                   {"action_type": action.type, "target": action.path or action.query})],
+                "read-only inspection assessed",
+            )
+        if action.type not in MUTATION_ACTION_TYPES or not action.path:
             return IntermediateAssessment(AssessmentStatus.INDETERMINATE, detail="action has no assessable file postcondition")
         try:
             observed = repository.read_file(action.path)
@@ -243,24 +424,5 @@ class Verifier:
 
     @staticmethod
     def _apply_edits(before_content: str, edits: list[dict[str, str]]) -> str:
-        """Independently derive the file contents required by exact edits."""
-        ranges: list[tuple[int, int, str]] = []
-        for index, edit in enumerate(edits):
-            old_text = edit["old_text"]
-            new_text = edit["new_text"]
-            first = before_content.find(old_text)
-            if first < 0:
-                raise ValueError(f"edit {index} old_text was not found")
-            if before_content.find(old_text, first + 1) >= 0:
-                raise ValueError(f"edit {index} old_text was not unique")
-            ranges.append((first, first + len(old_text), new_text))
-
-        ordered_ranges = sorted(ranges, key=lambda item: item[0])
-        for previous, current in zip(ordered_ranges, ordered_ranges[1:]):
-            if current[0] < previous[1]:
-                raise ValueError("edit ranges overlap")
-
-        expected = before_content
-        for start, end, replacement in sorted(ranges, key=lambda item: item[0], reverse=True):
-            expected = expected[:start] + replacement + expected[end:]
-        return expected
+        """Independently derive the file contents required by exact or normalized edits."""
+        return apply_text_edits(before_content, edits)

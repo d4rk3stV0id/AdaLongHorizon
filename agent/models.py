@@ -6,8 +6,10 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
+
+from .artifacts import default_state_dir
 
 
 def utc_now() -> str:
@@ -79,8 +81,10 @@ class InvalidationReason(StrEnum):
     UNSAFE_RETRY = "unsafe_retry"
 
 
-# PlanStep describes file mutations; "finish" remains an executor control action.
-PLAN_ACTION_TYPES = frozenset({"write_file", "edit_file"})
+# PlanStep describes file mutations and read-only inspections; "finish" remains an executor control action.
+MUTATION_ACTION_TYPES = frozenset({"write_file", "edit_file"})
+READ_ONLY_ACTION_TYPES = frozenset({"read_file", "search_code"})
+PLAN_ACTION_TYPES = MUTATION_ACTION_TYPES | READ_ONLY_ACTION_TYPES
 
 
 # ---------------------------------------------------------------------------
@@ -144,9 +148,18 @@ class Plan:
     revision_reason: str | None = None
     parent_plan_id: str | None = None
 
-    def validate(self) -> list[str]:
+    def validate(self, *, existing_files: set[str] | frozenset[str] | None = None) -> list[str]:
         """Return a list of validation errors (empty = valid)."""
         errors: list[str] = []
+        existing_norm = (
+            {
+                item.replace("\\", "/").strip().lstrip("./")
+                for item in existing_files
+                if isinstance(item, str) and item.strip()
+            }
+            if existing_files is not None
+            else None
+        )
         if not isinstance(self.issue_id, str) or not self.issue_id:
             errors.append("plan has an invalid issue_id")
         if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
@@ -189,6 +202,11 @@ class Plan:
             paths = step.expected_files if isinstance(step.expected_files, list) else []
             if not isinstance(step.expected_files, list):
                 errors.append(f"step '{step.step_id}' has invalid expected_files")
+            elif step.action_type in MUTATION_ACTION_TYPES and not step.expected_files:
+                errors.append(
+                    f"step '{step.step_id}' uses action_type '{step.action_type}' with empty expected_files; "
+                    "list exact target file paths or omit verification-only steps because tests run automatically after execution"
+                )
             for path in paths:
                 if not isinstance(path, str) or not path.strip():
                     errors.append(f"step '{step.step_id}' has an invalid expected file path")
@@ -198,6 +216,14 @@ class Plan:
                 if (posix_path.is_absolute() or windows_path.is_absolute()
                         or ".." in posix_path.parts or ".." in windows_path.parts):
                     errors.append(f"step '{step.step_id}' has an unsafe expected file path '{path}'")
+                    continue
+                if existing_norm is not None and step.action_type == "write_file":
+                    norm_target = path.replace("\\", "/").strip().lstrip("./")
+                    if norm_target in existing_norm:
+                        errors.append(
+                            f"step '{step.step_id}' uses action_type 'write_file' on existing file '{path}'; "
+                            "use 'edit_file' for existing repository files and reserve 'write_file' strictly for brand-new files"
+                        )
 
         graph = {step.step_id: step.dependencies for step in self.steps}
         visiting: set[str] = set()
@@ -260,10 +286,21 @@ class BudgetLedger:
             raise ValueError(f"unknown budget kind: {kind}")
         used, limit = limits[kind]
         if used + amount > limit:
-            raise BudgetExceeded(f"{kind} budget exhausted ({used}/{limit})")
+            remaining = max(0, limit - used)
+            raise BudgetExceeded(
+                f"{kind} budget exhausted (used={used}, requested={amount}, "
+                f"limit={limit}, remaining={remaining})",
+                dimension=kind, used=used, requested=amount, limit=limit, remaining=remaining,
+            )
         elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(self.started_at)).total_seconds()
         if elapsed > self.max_task_duration_seconds:
-            raise BudgetExceeded("task duration budget exhausted")
+            remaining = max(0.0, self.max_task_duration_seconds - elapsed)
+            raise BudgetExceeded(
+                f"task duration budget exhausted (used={elapsed:.3f}, requested=0, "
+                f"limit={self.max_task_duration_seconds}, remaining={remaining:.3f})",
+                dimension="task_duration_seconds", used=elapsed, requested=0,
+                limit=self.max_task_duration_seconds, remaining=remaining,
+            )
 
     def record(self, kind: str, amount: int = 1) -> None:
         self.check(kind, amount)
@@ -300,7 +337,13 @@ class BudgetLedger:
             raise ValueError("cost cannot be negative")
         if self.max_cost_estimate is not None and self.estimated_cost + amount > self.max_cost_estimate:
             from .errors import BudgetExceeded
-            raise BudgetExceeded("estimated cost budget exhausted")
+            remaining = max(0.0, self.max_cost_estimate - self.estimated_cost)
+            raise BudgetExceeded(
+                f"estimated cost budget exhausted (used={self.estimated_cost}, requested={amount}, "
+                f"limit={self.max_cost_estimate}, remaining={remaining})",
+                dimension="estimated_cost", used=self.estimated_cost, requested=amount,
+                limit=self.max_cost_estimate, remaining=remaining,
+            )
         self.estimated_cost += amount
 
     def record_failure(self, signature: str) -> None:
@@ -308,7 +351,42 @@ class BudgetLedger:
         self.last_failure_signature = signature
         if self.consecutive_failures > self.max_consecutive_identical_failures:
             from .errors import BudgetExceeded
-            raise BudgetExceeded("consecutive identical failure budget exhausted")
+            used = self.consecutive_failures - 1
+            remaining = max(0, self.max_consecutive_identical_failures - used)
+            raise BudgetExceeded(
+                "consecutive identical failure budget exhausted "
+                f"(used={used}, requested=1, limit={self.max_consecutive_identical_failures}, "
+                f"remaining={remaining})",
+                dimension="consecutive_failures", used=used, requested=1,
+                limit=self.max_consecutive_identical_failures, remaining=remaining,
+            )
+
+    def budget_snapshot(self) -> dict[str, dict[str, int | float | None]]:
+        """Return current consumption and remaining allowance for diagnostics."""
+        elapsed = max(
+            0.0,
+            (datetime.now(timezone.utc) - datetime.fromisoformat(self.started_at)).total_seconds(),
+        )
+        return {
+            "llm_calls": {"used": self.llm_calls, "limit": self.max_llm_calls,
+                          "remaining": max(0, self.max_llm_calls - self.llm_calls)},
+            "tool_actions": {"used": self.tool_actions, "limit": self.max_tool_actions,
+                             "remaining": max(0, self.max_tool_actions - self.tool_actions)},
+            "retries": {"used": self.retries, "limit": self.max_retries,
+                        "remaining": max(0, self.max_retries - self.retries)},
+            "tokens": {"used": self.actual_tokens + self.estimated_tokens,
+                       "limit": self.max_token_estimate,
+                       "remaining": max(0, self.max_token_estimate - self.actual_tokens - self.estimated_tokens)},
+            "task_duration_seconds": {"used": round(elapsed, 3),
+                                       "limit": self.max_task_duration_seconds,
+                                       "remaining": round(max(0.0, self.max_task_duration_seconds - elapsed), 3)},
+            "estimated_cost": {"used": self.estimated_cost, "limit": self.max_cost_estimate,
+                               "remaining": (max(0.0, self.max_cost_estimate - self.estimated_cost)
+                                             if self.max_cost_estimate is not None else None)},
+            "consecutive_failures": {"used": self.consecutive_failures,
+                                     "limit": self.max_consecutive_identical_failures,
+                                     "remaining": max(0, self.max_consecutive_identical_failures - self.consecutive_failures)},
+        }
 
     def clear_failures(self) -> None:
         self.consecutive_failures = 0
@@ -526,6 +604,7 @@ class RepositorySnapshot:
     baseline_status: str
     test_command: list[str] | None
     target_file_contents: dict[str, str] = field(default_factory=dict)
+    target_file_notes: dict[str, str] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -535,14 +614,32 @@ class RepositorySnapshot:
 @dataclass
 class AgentConfig:
     workspace: str
-    state_dir: str = ".agent-state"
-    max_file_bytes: int = 100_000
-    max_snapshot_files: int = 500
+    state_dir: str = field(default_factory=default_state_dir)
+    max_file_bytes: int = 500_000
+    max_snapshot_files: int = 2500
     command_timeout_seconds: float = 30.0
     provider: str = "deterministic"
     ollama_host: str = "http://localhost:11434"
+    ollama_num_gpu: int = 999
     llm_model: str = "qwen3:8b"
+    ollama_think: bool = False
+    gemini_thinking_level: str = "medium"
+    gemini_timeout_seconds: float = 120.0
     max_rounds: int = 12
     max_replans: int = 2
     max_safe_retries: int = 1
     no_progress_threshold: int = 2
+    max_token_estimate: int = 20_000
+    context_mode: Literal["baseline", "compact", "adaptive"] = "baseline"
+    planner_llm_model: str | None = None
+    executor_llm_model: str | None = None
+    planner_thinking: str | None = None
+    executor_thinking: str | None = None
+    temperature: float | None = None
+    planner_temperature: float | None = None
+    executor_temperature: float | None = None
+    ollama_num_ctx: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.context_mode not in {"baseline", "compact", "adaptive"}:
+            raise ValueError("context_mode must be 'baseline', 'compact', or 'adaptive'")

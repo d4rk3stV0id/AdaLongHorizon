@@ -249,6 +249,35 @@ def test_checkpoint_and_diff(git_repo: Path):
     assert "+modified" in repo.diff()
 
 
+def test_diff_includes_new_modified_deleted_and_binary_files_without_changing_index(git_repo: Path):
+    (git_repo / "modified.txt").write_text("before\n", encoding="utf-8")
+    (git_repo / "deleted.txt").write_text("remove me\n", encoding="utf-8")
+    subprocess.run(["git", "add", "modified.txt", "deleted.txt"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    (git_repo / "modified.txt").write_text("after\n", encoding="utf-8")
+    (git_repo / "deleted.txt").unlink()
+    (git_repo / "new.txt").write_text("created\n", encoding="utf-8")
+    (git_repo / "new.bin").write_bytes(b"\x00\x01\x02")
+    index_before = (git_repo / ".git" / "index").read_bytes()
+    objects_before = {
+        path.relative_to(git_repo / ".git" / "objects"): path.read_bytes()
+        for path in (git_repo / ".git" / "objects").rglob("*") if path.is_file()
+    }
+
+    patch = RepositoryAdapter(git_repo).diff()
+
+    assert "modified.txt" in patch and "-before" in patch and "+after" in patch
+    assert "deleted.txt" in patch and "-remove me" in patch
+    assert "new.txt" in patch and "+created" in patch
+    assert "new.bin" in patch and "GIT binary patch" in patch
+    assert (git_repo / ".git" / "index").read_bytes() == index_before
+    objects_after = {
+        path.relative_to(git_repo / ".git" / "objects"): path.read_bytes()
+        for path in (git_repo / ".git" / "objects").rglob("*") if path.is_file()
+    }
+    assert objects_after == objects_before
+
+
 def test_command_timeout(git_repo: Path):
     # Test timeout with CommandRunner
     runner = CommandRunner(git_repo, timeout=0.1)

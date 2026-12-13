@@ -136,6 +136,39 @@ def test_corrupt_persistent_progress_is_rejected(tmp_path):
         StateStore(tmp_path).load_progress("task-1")
 
 
+def test_progress_save_is_atomic_and_leaves_no_temporary_files(tmp_path):
+    progress = create_progress_state("task-atomic", IssueSpec("Add X", "Do X", ["X exists"]))
+    store = StateStore(tmp_path)
+
+    saved = store.save_progress(progress)
+
+    assert saved.exists()
+    assert not list(tmp_path.glob("*.tmp"))
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_progress_save_keeps_previous_valid_snapshot_and_load_recovers(tmp_path):
+    first = create_progress_state("task-backup", IssueSpec("First", "First state", ["one"]))
+    store = StateStore(tmp_path)
+    store.save_progress(first)
+    second = create_progress_state("task-backup", IssueSpec("Second", "Second state", ["two"]))
+    store.save_progress(second)
+
+    backup = tmp_path / "task-backup.progress.prev.json"
+    assert backup.exists()
+    assert PersistentTaskState.from_dict(json.loads(backup.read_text(encoding="utf-8"))) == first
+    (tmp_path / "task-backup.progress.json").write_text("{truncated", encoding="utf-8")
+
+    assert store.load_progress("task-backup") == first
+
+
+def test_corrupt_progress_without_backup_preserves_json_failure(tmp_path):
+    (tmp_path / "task-1.progress.json").write_text("{broken", encoding="utf-8")
+
+    with pytest.raises(json.JSONDecodeError):
+        StateStore(tmp_path).load_progress("task-1")
+
+
 @pytest.mark.parametrize(
     "mutate",
     [

@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import mock
 import pytest
 
-from agent.errors import BudgetExceeded, LLMConnectionError
+from agent.errors import ActionValidationError, BudgetExceeded, LLMConnectionError
 from agent.executor import Action, Executor
 from agent.llm.base import LLMProvider, LLMResponse
 from agent.llm.ollama import OllamaProvider
@@ -168,9 +168,9 @@ def test_executor_context_bounding(tmp_path: Path):
     executed = executor.execute_next(state, snapshot, bundle)
     assert executed is True
 
-    # Check bounded context passed to provider
+    # Check bounded context passed to provider (full files list preserved for scoring)
     bound_issue, bound_step, bound_snap, _ = mock_prov.received_context
-    assert len(bound_snap.files) == 100
+    assert len(bound_snap.files) == 200
     assert len(bound_snap.instructions) <= 8
     for v in bound_snap.instructions.values():
         assert len(v) <= 8000
@@ -377,23 +377,44 @@ def test_executor_consumes_ollama_response_validates_and_executes(tmp_path: Path
         "provider": "ollama", "model": "qwen3:8b", "prompt_tokens": 42,
         "output_tokens": 15, "total_tokens": 57, "duration_ms": 800.0,
         "done": True, "done_reason": "stop", "thinking_present": False,
-        "usage_available": True,
+        "usage_available": True, "effective_thinking": False,
+        "reasoning_config": "disabled",
     }
     assert state.budget.llm_calls == 1
     assert state.budget.actual_tokens == 57
     assert state.budget.estimated_tokens == 0
 
 
-def test_executor_rejects_invalid_ollama_action(tmp_path: Path):
+@pytest.mark.parametrize("payload", [{}, {"type": None}, {"type": "delete_file", "path": "x"}])
+def test_executor_records_invalid_ollama_action_for_safe_retry(tmp_path: Path, payload):
     repository = RepositoryAdapter(tmp_path)
     issue = IssueSpec("Bad action", "A task")
     step = PlanStep("step", "Make a change")
     state = TaskState(issue, plan=Plan(issue.issue_id, [step]))
     provider = OllamaProvider()
-    invalid = LLMResponse(content={"type": "delete_file", "path": "x"})
+    invalid = LLMResponse(content=payload)
+    events = []
+    class EventRecorder:
+        def emit(self, event_type, event_payload, *, round_number=None):
+            events.append((event_type, event_payload))
+
     with mock.patch.object(provider, "propose_action", return_value=invalid):
-        with pytest.raises(ValueError, match="unknown action type"):
-            Executor(repository, provider).execute_next(state, repository.inspect(), ObservationBundle(state.task_id))
+        with pytest.raises(ActionValidationError) as caught:
+            Executor(repository, provider, telemetry=EventRecorder()).execute_next(
+                state, repository.inspect(), ObservationBundle(state.task_id),
+            )
+    assert caught.value.step_id == "step"
+    assert state.transient["action_validation_failures"][0]["step_id"] == "step"
+    assert any(event_type == "action_validation_failed" for event_type, _ in events)
+    assert step.status == StepStatus.IN_PROGRESS
+
+    from agent.models import AgentConfig
+    from agent.replanning import ReplanDecisionKind, ReplanningController
+    from agent.verifier import Verifier
+    controller = ReplanningController(AgentConfig(workspace=str(tmp_path)), Verifier())
+    outcome = controller.classify(None, None, caught.value)
+    assert outcome.step_id == "step"
+    assert controller.decide(outcome, None) == ReplanDecisionKind.RETRY
 
 
 def test_executor_propagates_ollama_provider_failure(tmp_path: Path):

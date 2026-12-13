@@ -78,6 +78,7 @@ class MEAManager:
         budget: BudgetLedger,
         *,
         max_rounds: int,
+        min_llm_calls: int = 1,
     ) -> ControlDecision:
         if progress.status == ProgressStatus.COMPLETED or all(
             item.status == RequirementStatus.COMPLETED for item in progress.requirements
@@ -94,7 +95,7 @@ class MEAManager:
             # Every supported round needs at least one proposed action and one
             # test/verification tool operation.  Finer plan feasibility stays
             # with Planner because it knows the number of plan steps.
-            budget.check("llm", 1)
+            budget.check("llm", min_llm_calls)
             budget.check("tool", 1)
             budget.check("tokens", 0)
         except BudgetExceeded as exc:
