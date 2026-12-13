@@ -13,11 +13,11 @@ import pytest
 
 from agent.benchmarks import swebench
 from agent.errors import ActionValidationError, LLMConnectionError, RepositoryError
-from agent.executor import Executor
+from agent.executor import Executor, _observed_target_anchors
 from agent.llm.base import LLMResponse
 from agent.llm.gemini import GeminiProvider
-from agent.llm.ollama import ACTION_RESPONSE_SCHEMA, OllamaProvider, action_response_schema
-from agent.manager import BoundedExecutionContract
+from agent.llm.ollama import ACTION_RESPONSE_SCHEMA, OllamaProvider, _previous_action_error_block, action_response_schema
+from agent.manager import BoundedExecutionContract, ControlDecisionKind, MEAManager
 from agent.models import (
     AgentConfig,
     BudgetLedger,
@@ -35,10 +35,11 @@ from agent.models import (
     ToolResult,
 )
 from agent.orchestrator import Orchestrator
-from agent.planner import PlanValidationError, Planner
+from agent.planner import PlanValidationError, Planner, plan_response_schema
 from agent.replanning import ReplanDecisionKind, ReplanningController
+from agent.state.progress import create_progress_state
 from agent.tools.command_runner import CommandRunner
-from agent.tools.repository import RepositoryAdapter
+from agent.tools.repository import RepositoryAdapter, _nearest_candidate_hint
 from agent.verifier import HostTestStatus, Verifier
 
 
@@ -1059,3 +1060,379 @@ def test_round2_workspace_diff_awareness_and_round1_adaptive_invariance(git_repo
     assert len(ro_rounds) == 2
     assert "Prior Round Workspace Diff" not in ro_prompts[0]
     assert "Prior Round Workspace Diff" not in ro_prompts[1]
+
+
+# ---------------------------------------------------------------------------
+# 9. Audited 6-Item Reliability, Token-Efficiency & Telemetry Fixes
+# ---------------------------------------------------------------------------
+
+
+def test_fix1_observation_recency_retry_escape_and_irrelevant_read_fallback(git_repo: Path):
+    lines = [f"# filler padding line {i:04d} padding padding padding\n" for i in range(1, 1001)]
+    lines[119] = "def unrelated_helper():\n"
+    lines[120] = "    return 42\n"
+    lines[868] = "    def __getattr__(self, attr):\n"
+    lines[869] = "        return getattr(self.frame, attr)\n"
+    target_rel = "astropy/coordinates/sky_coordinate.py"
+    target_path = git_repo / target_rel
+    target_path.parent.mkdir(parents=True)
+    target_path.write_text("".join(lines), encoding="utf-8")
+    repo = RepositoryAdapter(git_repo)
+    snapshot = repo.inspect()
+
+    issue = IssueSpec("Fix __getattr__", "Fix __getattr__ AttributeError handling")
+    step = PlanStep("s1", "Update __getattr__ in sky_coordinate.py", expected_files=[target_rel], action_type="edit_file")
+
+    class CaptureProvider:
+        def __init__(self):
+            self.snaps: list[RepositorySnapshot] = []
+
+        def propose_action(self, i_arg, st_arg, sn_arg, s_arg):
+            self.snaps.append(sn_arg)
+            return {"type": "finish", "message": "done"}
+
+    cap = CaptureProvider()
+
+    # 1. Newer search_code overrides older stale read_file range
+    state1 = TaskState(issue, plan=Plan(issue.issue_id, [step]), budget=BudgetLedger(max_token_estimate=200_000))
+    state1.transient["inspection_observations"] = [
+        {
+            "key": f"read_file:{target_rel}:115:130",
+            "action_type": "read_file",
+            "target": target_rel,
+            "summary": f"# {target_rel} (lines 115-130 of 1000)\n120: def unrelated_helper():",
+        },
+        {
+            "key": f"search_code:__getattr__:{target_rel}:25",
+            "action_type": "search_code",
+            "target": "__getattr__",
+            "summary": f"{target_rel}:869:     def __getattr__(self, attr):",
+        },
+    ]
+    Executor(repo, cap).execute_next(state1, snapshot, ObservationBundle(state1.task_id))
+    assert "def __getattr__(self, attr):" in cap.snaps[-1].target_file_contents[target_rel]
+    assert "anchored to search_code line 869" in cap.snaps[-1].target_file_notes[target_rel]
+
+    # 2. Retry after last_action_error unlocks full 12,000 budget even when read_file is newest
+    step2 = PlanStep("s2", "Update __getattr__", expected_files=[target_rel], action_type="edit_file")
+    state2 = TaskState(issue, plan=Plan(issue.issue_id, [step2]), budget=BudgetLedger(max_token_estimate=200_000))
+    state2.transient["inspection_observations"] = [{
+        "key": f"read_file:{target_rel}:115:130",
+        "action_type": "read_file",
+        "target": target_rel,
+        "summary": f"# {target_rel} (lines 115-130 of 1000)\n120: def unrelated_helper():",
+    }]
+    state2.transient["last_action_error"] = {"step_id": "s2", "error": "edit 0 old_text was not found in target file"}
+    Executor(repo, cap).execute_next(state2, snapshot, ObservationBundle(state2.task_id))
+    retry_excerpt = cap.snaps[-1].target_file_contents[target_rel]
+    assert len(retry_excerpt) > 4_000
+    assert len(retry_excerpt) <= 12_000
+    assert "def __getattr__(self, attr):" in retry_excerpt
+
+    # 3. Non-retry edit_file with irrelevant read_file slice falls back to _extract_anchored_excerpt (full budget)
+    step3 = PlanStep("s3", "Update __getattr__", expected_files=[target_rel], action_type="edit_file")
+    state3 = TaskState(issue, plan=Plan(issue.issue_id, [step3]), budget=BudgetLedger(max_token_estimate=200_000))
+    state3.transient["inspection_observations"] = [{
+        "key": f"read_file:{target_rel}:115:130",
+        "action_type": "read_file",
+        "target": target_rel,
+        "summary": f"# {target_rel} (lines 115-130 of 1000)\n120: def unrelated_helper():",
+    }]
+    Executor(repo, cap).execute_next(state3, snapshot, ObservationBundle(state3.task_id))
+    fallback_excerpt = cap.snaps[-1].target_file_contents[target_rel]
+    assert len(fallback_excerpt) > 4_000
+    assert "def __getattr__(self, attr):" in fallback_excerpt
+    assert "anchored to recent read_file" not in cap.snaps[-1].target_file_notes[target_rel]
+
+
+def test_fix2_ave_empty_old_text_and_noop_share_retry_bucket_and_hint(tmp_path: Path):
+    controller = ReplanningController(AgentConfig(workspace=str(tmp_path), max_safe_retries=1), Verifier())
+    err_noop = ActionValidationError(
+        "no-op edit: new_text is identical to old_text; expected action_type='edit_file'",
+        step_id="step_2",
+    )
+    err_empty = ActionValidationError(
+        "edit_file edit 0 requires a non-empty 'old_text'; expected action_type='edit_file'",
+        step_id="step_2",
+    )
+    out_noop = controller.classify(None, None, err_noop)
+    out_empty = controller.classify(None, None, err_empty)
+    assert out_noop.signature == out_empty.signature
+    assert controller.decide(out_noop, None) == ReplanDecisionKind.RETRY
+    assert controller.decide(out_empty, None) == ReplanDecisionKind.REPLAN
+
+    issue = IssueSpec("Fix bug", "Fix bug")
+    step = PlanStep("step_2", "Edit file", expected_files=["a.py"], action_type="edit_file")
+    for msg in (str(err_noop), str(err_empty)):
+        state = TaskState(issue)
+        state.transient["last_action_validation_error"] = {"step_id": "step_2", "message": msg}
+        block = _previous_action_error_block(step, state, limit=900)
+        assert "verbatim snippet" in block
+        assert "new_text' must differ" in block
+
+
+def test_fix3_plan_schema_max_items_and_last_call_budget_gates(git_repo: Path):
+    from google.genai import types
+
+    schema = plan_response_schema(max_steps=2)
+    assert schema["properties"]["steps"]["maxItems"] == 2
+    sanitized = GeminiProvider._gemini_response_schema(schema)
+    dumped = types.Schema.model_validate(sanitized).model_dump(exclude_none=True, by_alias=True)
+    assert dumped["properties"]["steps"]["maxItems"] == 2
+
+    issue = IssueSpec("Fix bug", "Fix bug in mod.py", ["fixed"])
+    progress = create_progress_state("t-1", issue)
+    assert MEAManager().decide(progress, BudgetLedger(max_llm_calls=1), max_rounds=4, min_llm_calls=2).kind == ControlDecisionKind.BLOCKED
+
+    # budget_context exposes max_allowed_plan_steps in both baseline and compact/adaptive
+    snapshot = RepositorySnapshot(".", ["mod.py"], {}, "clean", None, "clean", None)
+    for mode in ("baseline", "compact"):
+        st = TaskState(issue, budget=BudgetLedger(max_llm_calls=4, llm_calls=1, max_tool_actions=10, tool_actions=1))
+        st.transient["context_mode"] = mode
+        prompt = OllamaProvider.build_plan_messages(issue, snapshot, st, st.budget)[1]["content"]
+        assert '"max_allowed_plan_steps": 3' in prompt
+
+    # Replanning is skipped cleanly when < 2 LLM calls remain
+    (git_repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+    class TightBudgetProvider:
+        def __init__(self):
+            self.plan_calls = 0
+
+        def propose_plan(self, i, s, st, b, schema_arg):
+            self.plan_calls += 1
+            return {
+                "steps": [{
+                    "step_id": "s1",
+                    "objective": "Edit mod.py",
+                    "dependencies": [],
+                    "expected_files": ["mod.py"],
+                    "action_type": "edit_file",
+                    "acceptance_checks": ["ok"],
+                    "risk_level": "low",
+                    "estimated_cost": 1,
+                }],
+            }
+
+        def propose_action(self, i, step, s, st):
+            return {"type": "edit_file", "path": "mod.py", "edits": [{"old_text": "NONEXISTENT", "new_text": "x = 2"}]}
+
+    provider = TightBudgetProvider()
+    orch = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama", max_rounds=3, max_replans=2, max_safe_retries=0), provider)
+    budget = BudgetLedger(max_llm_calls=3, max_token_estimate=200_000)
+    progress2, rounds2 = orch.run_persistent(issue, budget=budget)
+    # 1 plan call + 1 failed action call => 1 call left (<2), so no hopeless replan call is burned
+    assert provider.plan_calls == 1
+    assert budget.llm_calls == 2
+    assert len(rounds2) == 1
+    assert progress2.status.value == "blocked"
+
+
+def test_fix4_adaptive_env_unavailable_no_premature_tier1_and_normalized_planning_telemetry(git_repo: Path):
+    (git_repo / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+    seen_tiers: list[tuple[int, int | None, bool | None]] = []
+
+    class InspectThenEditAdaptiveProvider:
+        def __init__(self):
+            self.r = 0
+
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            self.r += 1
+            seen_tiers.append((self.r, state.transient.get("adaptive_tier"), state.transient.get("last_verification_failed")))
+            if self.r == 1:
+                return {"steps": [{
+                    "step_id": "read",
+                    "objective": "Read mod.py",
+                    "dependencies": [],
+                    "expected_files": ["mod.py"],
+                    "action_type": "read_file",
+                    "acceptance_checks": ["read"],
+                    "risk_level": "low",
+                    "estimated_cost": 1,
+                }]}
+            return {"steps": [{
+                "step_id": "edit",
+                "objective": "Edit mod.py",
+                "dependencies": [],
+                "expected_files": ["mod.py"],
+                "action_type": "edit_file",
+                "acceptance_checks": ["edited"],
+                "risk_level": "low",
+                "estimated_cost": 1,
+            }]}
+
+        def propose_action(self, issue, step, snapshot, state):
+            if step.action_type == "read_file":
+                return {"type": "read_file", "path": "mod.py", "start_line": 1, "end_line": 5}
+            return {"type": "edit_file", "path": "mod.py", "edits": [{"old_text": "return 1", "new_text": "return 2"}]}
+
+    orch = Orchestrator(
+        AgentConfig(workspace=str(git_repo), provider="ollama", context_mode="adaptive", max_rounds=4, max_token_estimate=200_000),
+        InspectThenEditAdaptiveProvider(),
+    )
+    orch.repository.run_command = lambda args, timeout=None: ToolResult(
+        "run_command", False, stderr="ModuleNotFoundError: No module named 'missing_dep'", exit_code=2,
+    )
+    progress, rounds = orch.run_persistent(IssueSpec("Fix f", "Fix f", ["works"]))
+    assert len(rounds) == 2
+    assert seen_tiers == [(1, 0, None), (2, 0, False)]
+    assert rounds[1][1].audit_result.verified is False
+    assert progress.rounds[1].host_test_status == HostTestStatus.ENV_UNAVAILABLE.value
+
+    # Failed initial planning emits normalized telemetry with role="planner", stage="planning", success=False, local_duration_ms
+    class InvalidPlanProvider:
+        def propose_plan(self, *args):
+            return LLMResponse(
+                content={"steps": []},
+                prompt_tokens=10,
+                output_tokens=2,
+                total_tokens=12,
+                duration_ms=20.0,
+                model="mock-gemini",
+                provider="gemini",
+                usage_available=True,
+            )
+
+        def propose_action(self, *args):
+            raise AssertionError("not reached")
+
+    orch_fail = Orchestrator(
+        AgentConfig(workspace=str(git_repo), provider="gemini", context_mode="adaptive", max_token_estimate=200_000),
+        InvalidPlanProvider(),
+    )
+    state_fail, _ = orch_fail.run(IssueSpec("Bad plan", "Empty steps"))
+    assert state_fail.status == Lifecycle.FAILED
+    exec_events_path = next(
+        manifest.with_name("events.jsonl")
+        for manifest in (git_repo / ".agent-state" / "telemetry" / "executions").glob("*/manifest.json")
+        if json.loads(manifest.read_text(encoding="utf-8")).get("task_id") == state_fail.task_id
+    )
+    llm_evs = [
+        json.loads(line) for line in exec_events_path.read_text(encoding="utf-8").splitlines()
+        if json.loads(line).get("event_type") == "llm_invocation_completed"
+    ]
+    assert len(llm_evs) == 1
+    ev_payload = llm_evs[0]["payload"]
+    assert ev_payload["role"] == "planner"
+    assert ev_payload["stage"] == "planning"
+    assert ev_payload["success"] is False
+    assert ev_payload["context_mode"] == "adaptive"
+    assert ev_payload["adaptive_tier"] == 0
+    assert isinstance(ev_payload.get("local_duration_ms"), float)
+
+    # Tier-1 issue description cap raised to 1500 chars while Tier-0 remains identical to compact
+    long_desc = "D" * 1400
+    long_issue = IssueSpec("Long", long_desc)
+    snap = RepositorySnapshot(".", ["mod.py"], {}, "clean", None, "clean", None)
+    t1_state = TaskState(long_issue)
+    t1_state.transient["context_mode"] = "adaptive"
+    t1_state.transient["adaptive_tier"] = 1
+    t1_prompt = OllamaProvider.build_plan_messages(long_issue, snap, t1_state, t1_state.budget)[1]["content"]
+    assert long_desc in t1_prompt
+
+
+def test_fix5_first_diverging_line_hint_signature_strip_and_env_fingerprint(tmp_path: Path):
+    content_lines = [
+        "def test_example():\n",
+        "    # Comment line\n",
+        "    cached = Pipeline([\n",
+        '        "first line"\n',
+        '        "second line")\n',
+    ]
+    old_lines = [
+        "def test_example():",
+        "    # Comment line",
+        "    cached = Pipeline([",
+        '        "first line"',
+        '        "second line"',
+    ]
+    hint = _nearest_candidate_hint(content_lines, old_lines)
+    assert "first mismatch at line 5:" in hint
+    assert "file has" in hint and "old_text has" in hint
+
+    # Trivial short anchors (<6 chars) must not produce misleading ')' hints
+    assert _nearest_candidate_hint(["    return (\n        x\n    )\n"], [")", "x"]) == ""
+
+    # Signature normalization strips (first mismatch at line ...) even with ')' inside repr
+    detail = (
+        "edit 0 old_text was not found in target file "
+        "(first mismatch at line 969: file has '   \"foo\")', old_text has '   \"foo\"')"
+    )
+    assert ReplanningController._normalize_signature_detail(detail) == "edit 0 old_text was not found in target file"
+
+    # environment_fingerprint reflects git_status and observation keys
+    repo = RepositoryAdapter(tmp_path)
+    controller = ReplanningController(AgentConfig(workspace=str(tmp_path)), Verifier())
+    contract = BoundedExecutionContract("t1", 1, "issue", "fix", ["R1"], ["ok"], [], [])
+    plan = Plan("issue", [PlanStep("s1", "Edit mod.py", expected_files=["mod.py"], action_type="edit_file")])
+    snap_clean = RepositorySnapshot(str(tmp_path), ["mod.py"], {}, "clean", None, "clean", None)
+    snap_dirty = RepositorySnapshot(str(tmp_path), ["mod.py"], {}, " M mod.py", None, "clean", None)
+    fp1 = controller.environment_fingerprint(snap_clean, plan, observation_keys=[])
+    fp2 = controller.environment_fingerprint(snap_dirty, plan, observation_keys=[])
+    fp3 = controller.environment_fingerprint(snap_clean, plan, observation_keys=["search_code:foo::25"])
+    assert fp1 != fp2
+    assert fp1 != fp3
+
+
+def test_fix6_search_code_context_lines_and_planner_search_first_cue(git_repo: Path):
+    (git_repo / "pkg").mkdir()
+    (git_repo / "pkg" / "mod.py").write_text(
+        "line_1 = 1\n"
+        "line_2 = 2\n"
+        "def target_symbol(x):\n"
+        "    return x + 10\n"
+        "line_5 = 5\n",
+        encoding="utf-8",
+    )
+    (git_repo / "pkg" / "many.py").write_text(
+        "\n".join(f"many_hit_{i} = {i}" for i in range(1, 9)) + "\n",
+        encoding="utf-8",
+    )
+    repo = RepositoryAdapter(git_repo)
+
+    res = repo.search_code("target_symbol", path_prefix="pkg")
+    assert "# Matches for 'target_symbol' (1 shown):" in res
+    assert "pkg/mod.py-1- line_1 = 1" in res
+    assert "pkg/mod.py-2- line_2 = 2" in res
+    assert "pkg/mod.py:3: def target_symbol(x):" in res
+    assert "pkg/mod.py-4-     return x + 10" in res
+    assert "pkg/mod.py-5- line_5 = 5" in res
+
+    # _observed_target_anchors must ignore '-' context lines and anchor only on ':3:'
+    read_ranges, search_lines, last_read_idx, last_search_idx = _observed_target_anchors(
+        [{"key": "search_code:target_symbol:pkg:25", "action_type": "search_code", "target": "target_symbol", "summary": res}],
+        "pkg/mod.py",
+    )
+    assert read_ranges == []
+    assert search_lines == [3]
+    assert last_read_idx == -1 and last_search_idx == 0
+
+    # >5 hits remain compact single-line-per-hit without context expansion
+    many_res = repo.search_code("many_hit_", path_prefix="pkg")
+    assert "# Matches for 'many_hit_' (8 shown):" in many_res
+    assert "pkg/many.py-" not in many_res
+
+    # Planner prompts contain search_code-first cue and preserve adaptive tier-0 == compact invariance
+    issue = IssueSpec("Locate symbol", "Fix target_symbol in pkg/mod.py")
+    snap = repo.inspect()
+    for mode in ("baseline", "compact", "adaptive"):
+        st = TaskState(issue)
+        st.transient["context_mode"] = mode
+        if mode == "adaptive":
+            st.transient["adaptive_tier"] = 0
+        prompt = OllamaProvider.build_plan_messages(issue, snap, st, st.budget)[1]["content"]
+        assert "use search_code first rather than guessing line ranges with read_file" in prompt
+
+    c_state = TaskState(issue)
+    c_state.transient["context_mode"] = "compact"
+    a_state = TaskState(issue)
+    a_state.transient["context_mode"] = "adaptive"
+    a_state.transient["adaptive_tier"] = 0
+    assert OllamaProvider.build_plan_messages(issue, snap, c_state, c_state.budget) == (
+        OllamaProvider.build_plan_messages(issue, snap, a_state, a_state.budget)
+    )

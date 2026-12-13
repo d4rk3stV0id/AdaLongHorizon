@@ -203,14 +203,19 @@ def _normalize_rel_path(path: str) -> str:
     return path.replace("\\", "/").strip().lstrip("./")
 
 
-def _observed_target_anchors(observations: Any, path: str) -> tuple[list[tuple[int, int]], list[int]]:
-    """Extract observed read_file line ranges and search_code line hits for ``path``."""
+def _observed_target_anchors(
+    observations: Any, path: str,
+) -> tuple[list[tuple[int, int]], list[int], int, int]:
+    """Extract observed read_file line ranges, latest search_code hits, and recency indices for ``path``."""
     if not isinstance(observations, list) or not observations:
-        return [], []
+        return [], [], -1, -1
     target_norm = _normalize_rel_path(path)
     read_ranges: list[tuple[int, int]] = []
     search_lines: list[int] = []
-    for item in observations:
+    latest_search_lines: list[int] = []
+    last_read_idx = -1
+    last_search_idx = -1
+    for obs_idx, item in enumerate(observations):
         if not isinstance(item, dict):
             continue
         action_type = item.get("action_type")
@@ -224,6 +229,7 @@ def _observed_target_anchors(observations: Any, path: str) -> tuple[list[tuple[i
                 s_line, e_line = int(match.group(1)), int(match.group(2))
                 if s_line >= 1 and e_line >= s_line:
                     read_ranges.append((s_line, e_line))
+                    last_read_idx = obs_idx
                 continue
             key = str(item.get("key") or "")
             if key.startswith("read_file:"):
@@ -232,7 +238,9 @@ def _observed_target_anchors(observations: Any, path: str) -> tuple[list[tuple[i
                     s_line, e_line = int(parts[1]), int(parts[2])
                     if s_line >= 1 and e_line >= s_line:
                         read_ranges.append((s_line, e_line))
+                        last_read_idx = obs_idx
         elif action_type == "search_code":
+            obs_hits: list[int] = []
             for raw_line in summary.splitlines():
                 match = re.match(r"^([^\r\n:]+):(\d+):", raw_line)
                 if not match:
@@ -240,8 +248,40 @@ def _observed_target_anchors(observations: Any, path: str) -> tuple[list[tuple[i
                 if _normalize_rel_path(match.group(1)) == target_norm:
                     lineno = int(match.group(2))
                     if lineno >= 1:
-                        search_lines.append(lineno)
-    return read_ranges, search_lines
+                        obs_hits.append(lineno)
+            if obs_hits:
+                search_lines.extend(obs_hits)
+                latest_search_lines = obs_hits
+                last_search_idx = obs_idx
+    return read_ranges, (latest_search_lines or search_lines), last_read_idx, last_search_idx
+
+
+def _read_slice_matches_query(contents: str, obs_start: int, obs_end: int, query_text: str) -> bool:
+    """Return True if the observed read_file slice contains high-signal query tokens."""
+    tokens = [
+        tok.lower() for tok in dict.fromkeys(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", query_text))
+        if tok.lower() not in _EXCERPT_STOPWORDS
+    ]
+    if not tokens:
+        return True
+    lines = contents.splitlines()
+    if not lines:
+        return True
+    lower_lines = [ln.lower() for ln in lines]
+    df: list[tuple[int, int, str]] = []
+    for idx, tok in enumerate(tokens):
+        count = sum(1 for ln in lower_lines if tok in ln)
+        if count > 0:
+            df.append((count, idx, tok))
+    if not df:
+        return True
+    df.sort(key=lambda item: (item[0], item[1]))
+    min_df = df[0][0]
+    top_rare = [tok for count, _, tok in df if count <= min_df * 3][:3]
+    start_idx = max(0, obs_start - 6)
+    end_idx = min(len(lines), obs_end + 5)
+    slice_text = "\n".join(lower_lines[start_idx:end_idx])
+    return any(tok in slice_text for tok in top_rare)
 
 
 def _extract_line_anchored_excerpt(
@@ -521,10 +561,17 @@ class Executor:
         allocated: dict[str, str] = {}
         pending = sorted(readable_files, key=lambda pair: len(pair[1]))
         observations_list = state.transient.get("inspection_observations")
+        is_step_retry = any(
+            isinstance(state.transient.get(k), dict) and state.transient[k].get("step_id") in (None, step.step_id)
+            for k in ("last_action_error", "last_action_validation_error")
+        )
+        focus_query = f"{step.objective}\n{state.issue.title}"
         for idx, (path, contents) in enumerate(pending):
-            read_ranges, search_lines = _observed_target_anchors(observations_list, path)
+            read_ranges, search_lines, last_read_idx, last_search_idx = _observed_target_anchors(
+                observations_list, path,
+            )
             total_lines = len(contents.splitlines())
-            if read_ranges:
+            if read_ranges and not is_step_retry:
                 obs_start, obs_end = read_ranges[-1]
                 if total_lines > 0 and obs_start <= 1 and obs_end >= total_lines:
                     target_file_notes[path] = (
@@ -538,7 +585,15 @@ class Executor:
             files_left = len(pending) - idx
             file_budget = remaining_chars if files_left == 1 else max(1, remaining_chars // files_left)
             file_budget = min(file_budget, remaining_chars)
-            if read_ranges and len(contents) > min(file_budget, 4_000):
+            search_is_newer = bool(search_lines) and last_search_idx > last_read_idx
+            use_read_anchor = (
+                bool(read_ranges)
+                and not search_is_newer
+                and not is_step_retry
+                and len(contents) > min(file_budget, 4_000)
+                and _read_slice_matches_query(contents, read_ranges[-1][0], read_ranges[-1][1], focus_query)
+            )
+            if use_read_anchor:
                 obs_start, obs_end = read_ranges[-1]
                 obs_window_budget = min(file_budget, 4_000)
                 excerpt, start_line, end_line, total_lines = _extract_line_anchored_excerpt(
@@ -551,7 +606,7 @@ class Executor:
                     f"anchored to recent read_file lines {obs_start}-{obs_end}; "
                     f"truncated from {len(contents)} to {len(excerpt)} chars)"
                 )
-            elif not read_ranges and search_lines and len(contents) > file_budget:
+            elif search_lines and (search_is_newer or not read_ranges or is_step_retry) and len(contents) > file_budget:
                 anchor_start = min(search_lines)
                 anchor_end = min(max(search_lines), anchor_start + 80)
                 excerpt, start_line, end_line, total_lines = _extract_line_anchored_excerpt(

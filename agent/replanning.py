@@ -46,16 +46,21 @@ class ReplanningController:
         if state is not None:
             self._restore_from_state(state)
             if state.plan is not None and contract is not None and snapshot is not None:
-                self.register_plan(state.plan, contract, snapshot)
+                self.register_plan(
+                    state.plan, contract, snapshot,
+                    observation_keys=state.transient.get("round_observation_keys"),
+                )
 
     def register_plan(
         self,
         plan: Plan,
         contract: BoundedExecutionContract,
         snapshot: RepositorySnapshot,
+        *,
+        observation_keys: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         """Record an active plan's fingerprint so replan #1 cannot repeat it."""
-        self._seen.add(self.plan_fingerprint(plan, contract, snapshot))
+        self._seen.add(self.plan_fingerprint(plan, contract, snapshot, observation_keys=observation_keys))
 
     def _restore_from_state(self, state: TaskState) -> None:
         """Restore M4 replanning history and prior outcomes from durable task state."""
@@ -204,7 +209,9 @@ class ReplanningController:
             "objective": contract.immediate_objective,
             "remaining_subgoals": remaining[:20],
             "recent_outcomes": [asdict(item) for item in self.outcomes[-8:]],
-            "environment": self.environment_fingerprint(snapshot, state.plan),
+            "environment": self.environment_fingerprint(
+                snapshot, state.plan, observation_keys=state.transient.get("round_observation_keys"),
+            ),
             "remaining_budget": {"llm": state.budget.max_llm_calls - state.budget.llm_calls,
                                  "tool": state.budget.max_tool_actions - state.budget.tool_actions},
         }
@@ -236,18 +243,22 @@ class ReplanningController:
             and effective_outcome.kind == ExecutionOutcomeKind.RECOVERABLE_FAILURE
             and effective_outcome.reason in {InvalidationReason.TRANSIENT_TIMEOUT, InvalidationReason.TRANSIENT_PROVIDER}
         )
-        fingerprint = self.plan_fingerprint(candidate, contract, snapshot)
+        fingerprint = self.plan_fingerprint(
+            candidate, contract, snapshot,
+            observation_keys=state.transient.get("round_observation_keys"),
+        )
         if fingerprint in self._seen and not transient_provider_failure:
             errors.append("candidate repeats an equivalent strategy in an unchanged environment")
         return errors
 
     def activate(self, old: Plan, candidate: Plan, contract: BoundedExecutionContract,
-                 snapshot: RepositorySnapshot, outcome: ExecutionOutcome) -> None:
+                 snapshot: RepositorySnapshot, outcome: ExecutionOutcome, *,
+                 observation_keys: list[str] | tuple[str, ...] | None = None) -> None:
         candidate.parent_plan_id = old.plan_id
         candidate.version = old.version + 1
         candidate.requirement_ids = list(contract.requirement_ids)
         candidate.revision_reason = outcome.reason.value if outcome.reason else outcome.kind.value
-        self._seen.add(self.plan_fingerprint(candidate, contract, snapshot))
+        self._seen.add(self.plan_fingerprint(candidate, contract, snapshot, observation_keys=observation_keys))
         self._replans += 1
         self.history.append(ReplanHistoryEntry(old.plan_id, old.version, outcome.signature, "activated",
                                                candidate.revision_reason, candidate.plan_id, candidate.version))
@@ -256,27 +267,61 @@ class ReplanningController:
         self.history.append(ReplanHistoryEntry(old.plan_id, old.version, outcome.signature, "rejected", reason))
 
     @staticmethod
-    def environment_fingerprint(snapshot: RepositorySnapshot, plan: Plan | None) -> str:
+    def environment_fingerprint(
+        snapshot: RepositorySnapshot,
+        plan: Plan | None,
+        *,
+        observation_keys: list[str] | tuple[str, ...] | None = None,
+    ) -> str:
         paths = sorted({path for step in (plan.steps if plan else []) for path in step.expected_files})[:20]
         relevant = {path: snapshot.target_file_contents.get(path, "<not-captured>") for path in paths}
-        value = json.dumps({"files": paths, "contents": relevant, "test": snapshot.test_command}, sort_keys=True)
+        payload: dict[str, Any] = {
+            "files": paths,
+            "contents": relevant,
+            "test": snapshot.test_command,
+            "git_status": snapshot.git_status,
+        }
+        if observation_keys:
+            payload["observations"] = sorted(str(key) for key in set(observation_keys))
+        value = json.dumps(payload, sort_keys=True)
         return sha256(value.encode()).hexdigest()
 
     @classmethod
-    def plan_fingerprint(cls, plan: Plan, contract: BoundedExecutionContract, snapshot: RepositorySnapshot) -> str:
+    def plan_fingerprint(
+        cls,
+        plan: Plan,
+        contract: BoundedExecutionContract,
+        snapshot: RepositorySnapshot,
+        *,
+        observation_keys: list[str] | tuple[str, ...] | None = None,
+    ) -> str:
         steps = sorted((step.objective.strip().lower(), tuple(sorted(step.dependencies)),
                         step.action_type, tuple(sorted(step.expected_files)), tuple(sorted(step.completion_conditions)))
                        for step in plan.steps)
-        value = json.dumps({"requirements": contract.requirement_ids, "criteria": contract.acceptance_criteria,
-                            "steps": steps, "environment": cls.environment_fingerprint(snapshot, plan)}, sort_keys=True)
+        value = json.dumps({
+            "requirements": contract.requirement_ids,
+            "criteria": contract.acceptance_criteria,
+            "steps": steps,
+            "environment": cls.environment_fingerprint(snapshot, plan, observation_keys=observation_keys),
+        }, sort_keys=True)
         return sha256(value.encode()).hexdigest()
 
     @staticmethod
     def _normalize_signature_detail(detail: str) -> str:
-        """Strip variable line/candidate hints from old_text errors so retries deduplicate."""
+        """Strip variable line/candidate hints and normalize redundant AVE retries."""
         lower = detail.lower()
+        if (
+            "no-op edit: new_text is identical to old_text" in lower
+            or ("edit_file edit" in lower and "requires a non-empty 'old_text'" in lower)
+        ):
+            return "edit_file invalid empty/no-op edit"
         if "old_text was not found" in lower or "old_text was found multiple times" in lower:
-            normalized = re.sub(r"\s*\(nearest candidate at line \d+:.*?\)", "", detail, flags=re.IGNORECASE)
+            normalized = re.sub(
+                r"\s*\((?:nearest candidate|first mismatch) at line \d+:.*\)$",
+                "",
+                detail,
+                flags=re.IGNORECASE,
+            )
             normalized = re.sub(r"\s*\(\d+\s+(?:trailing-whitespace\s+)?matches\)", "", normalized, flags=re.IGNORECASE)
             normalized = re.sub(r"\s*at lines\s+[0-9,\s]+", "", normalized, flags=re.IGNORECASE)
             normalized = re.sub(r"\s+", " ", normalized).strip()

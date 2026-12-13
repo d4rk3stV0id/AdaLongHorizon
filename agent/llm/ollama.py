@@ -279,6 +279,14 @@ def _previous_action_error_block(step: PlanStep, state: TaskState, *, limit: int
     if not messages:
         return ""
     joined = _compact_text(" | ".join(dict.fromkeys(messages)), limit)
+    joined_lower = joined.lower()
+    if "no-op edit" in joined_lower or "requires a non-empty 'old_text'" in joined_lower:
+        reminder = (
+            " Reminder: 'old_text' must be a non-empty verbatim snippet copied from the shown file lines "
+            "and 'new_text' must differ from 'old_text'."
+        )
+        if len(joined) + len(reminder) <= limit + len(reminder):
+            joined = joined + reminder
     return f"\nPrevious Attempt Error (fix this in your next action):\n{joined}\n"
 
 
@@ -435,13 +443,16 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
                                                pair[0].lower()))
     instructions = "\n\n".join(f"--- {path} ---\n{_compact_text(text, 600)}"
                                 for path, text in instructions_items[:3])[:1800] or "None"
-    description = _compact_text(issue.description, 350 if tier == 2 else 900 if tier == 1 else 600 if replanning else 4500)
+    description = _compact_text(issue.description, 350 if tier == 2 else 1500 if tier == 1 else 600 if replanning else 4500)
     criteria = _compact_requirements(issue)
     compact_persistent = _compact_persistent_context(persistent, issue)
+    remaining_llm = max(0, budget.max_llm_calls - budget.llm_calls)
+    remaining_tools = max(0, budget.max_tool_actions - budget.tool_actions)
     budget_context = {
-        "remaining_llm_calls": max(0, budget.max_llm_calls - budget.llm_calls),
-        "remaining_tool_actions": max(0, budget.max_tool_actions - budget.tool_actions),
+        "remaining_llm_calls": remaining_llm,
+        "remaining_tool_actions": remaining_tools,
         "remaining_token_budget": max(0, budget.max_token_estimate - budget.estimated_tokens - budget.actual_tokens),
+        "max_allowed_plan_steps": max(1, min(remaining_llm, max(0, remaining_tools - 1))),
     }
     obs_limit = 2000 if tier >= 2 else 3000 if tier == 1 else 4000
     obs_block = _observation_memory_block(state, limit=obs_limit)
@@ -463,6 +474,7 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
         "Available read-only inspection actions: read_file(path, start_line, end_line) and search_code(query, path_prefix, max_matches). "
         "If the target file and exact edit are already clear from context, plan edit_file directly without wasting calls on inspection; "
         "if the target file/symbol is uncertain or truncated, plan 1-2 focused search_code/read_file steps first, then edit in the next step or next round. "
+        "When locating a symbol or method in a large or unfamiliar file, use search_code first rather than guessing line ranges with read_file. "
         "Use small file mutation steps with exact non-empty expected_files: always use edit_file (never write_file) for existing files, and reserve write_file strictly for brand-new files. "
         "Verification and tests run automatically after steps—never emit a write_file or edit_file step to run tests. "
         "Dependencies must refer to step IDs in this plan. Return only the object matching the provided JSON Schema."
@@ -842,6 +854,7 @@ class OllamaProvider:
             "Read-only inspection actions available when needed: read_file (path, start_line, end_line) and search_code (query, path_prefix, max_matches). "
             "If the target file and exact edit are already clear from context, plan edit_file directly without wasting calls on inspection; "
             "if the target file/symbol is uncertain or truncated, plan 1-2 focused search_code/read_file steps first, then edit in the next step or next round. "
+            "When locating a symbol or method in a large or unfamiliar file, use search_code first rather than guessing line ranges with read_file. "
             "Set action_type to edit_file (never write_file) for existing files listed as available, "
             "reserve write_file strictly for brand-new files, and always list exact non-empty expected_files on mutation steps. "
             "Verification and tests run automatically after steps—never emit a write_file or edit_file step to run tests. "
@@ -855,12 +868,15 @@ class OllamaProvider:
                 "\n\nReplanning failure and remaining-subgoal context:\n"
                 + json.dumps(replanning_context, ensure_ascii=False, sort_keys=True)
             )
+        remaining_llm = max(0, budget.max_llm_calls - budget.llm_calls)
+        remaining_tools = max(0, budget.max_tool_actions - budget.tool_actions)
         budget_context = {
-            "remaining_llm_calls": max(0, budget.max_llm_calls - budget.llm_calls),
-            "remaining_tool_actions": max(0, budget.max_tool_actions - budget.tool_actions),
+            "remaining_llm_calls": remaining_llm,
+            "remaining_tool_actions": remaining_tools,
             "remaining_token_budget": max(
                 0, budget.max_token_estimate - budget.estimated_tokens - budget.actual_tokens,
             ),
+            "max_allowed_plan_steps": max(1, min(remaining_llm, max(0, remaining_tools - 1))),
         }
         messages = [
             {

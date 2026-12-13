@@ -11,8 +11,44 @@ from .command_runner import CommandRunner
 
 def _nearest_candidate_hint(content_lines: list[str], old_lines: list[str]) -> str:
     """Return a concise line hint when ``old_text`` fails to match."""
-    anchors = [line.strip() for line in old_lines if line.strip()]
-    if not anchors or not content_lines:
+    if not old_lines or not content_lines:
+        return ""
+    if len(old_lines) >= 2:
+        first_anchor = next(
+            ((idx, line.strip()) for idx, line in enumerate(old_lines) if len(line.strip()) >= 6),
+            None,
+        )
+        if first_anchor is not None:
+            anchor_offset, anchor_stripped = first_anchor
+            candidate_starts = [
+                idx - anchor_offset
+                for idx, raw_line in enumerate(content_lines)
+                if raw_line.strip() == anchor_stripped and 0 <= idx - anchor_offset < len(content_lines)
+            ]
+            if candidate_starts:
+                def _match_score(start: int) -> tuple[int, int]:
+                    matched = sum(
+                        1
+                        for k, old_line in enumerate(old_lines)
+                        if start + k < len(content_lines)
+                        and content_lines[start + k].rstrip(" \t\r\n") == old_line.rstrip(" \t")
+                    )
+                    return matched, -start
+
+                best_start = max(candidate_starts, key=_match_score)
+                for k, old_line in enumerate(old_lines):
+                    file_idx = best_start + k
+                    if file_idx >= len(content_lines):
+                        return f" (first mismatch at line {file_idx + 1}: file ends before {old_line[:80]!r})"
+                    file_line = content_lines[file_idx].rstrip("\r\n")
+                    if file_line != old_line:
+                        return (
+                            f" (first mismatch at line {file_idx + 1}: "
+                            f"file has {file_line[:80]!r}, old_text has {old_line[:80]!r})"
+                        )
+
+    anchors = [line.strip() for line in old_lines if len(line.strip()) >= 6]
+    if not anchors:
         return ""
     anchor = max(anchors, key=len)
     best_line = 0
@@ -281,8 +317,9 @@ class RepositoryAdapter:
 
         candidate_files.sort(key=lambda item: (0 if item[0].endswith(".py") else 1, item[0]))
 
-        def _collect_matches(case_sensitive: bool) -> tuple[list[str], bool]:
-            matches: list[str] = []
+        def _collect_matches(case_sensitive: bool) -> tuple[list[str], int, bool]:
+            hits: list[tuple[str, int, list[str]]] = []
+            match_lines: list[str] = []
             truncated = False
             needle = query if case_sensitive else query.lower()
             used = 0
@@ -297,34 +334,64 @@ class RepositoryAdapter:
                     text = raw.decode("utf-8")
                 except (OSError, UnicodeDecodeError):
                     continue
-                for lineno, raw_line in enumerate(text.splitlines(), start=1):
+                file_lines = text.splitlines()
+                for lineno, raw_line in enumerate(file_lines, start=1):
                     haystack = raw_line if case_sensitive else raw_line.lower()
                     if needle in haystack:
                         formatted = f"{rel}:{lineno}: {raw_line.rstrip()[:300]}"
-                        extra = len(formatted) + (1 if matches else 0)
-                        if len(matches) >= effective_max_matches or used + extra > max(0, max_chars - reserve):
-                            if not matches and used == 0:
-                                matches.append(formatted[:max(0, max_chars - reserve)])
+                        extra = len(formatted) + (1 if match_lines else 0)
+                        if len(match_lines) >= effective_max_matches or used + extra > max(0, max_chars - reserve):
+                            if not match_lines and used == 0:
+                                match_lines.append(formatted[:max(0, max_chars - reserve)])
+                                hits.append((rel, lineno, file_lines))
                             truncated = True
-                            return matches, truncated
-                        matches.append(formatted)
+                            break
+                        match_lines.append(formatted)
+                        hits.append((rel, lineno, file_lines))
                         used += extra
-            return matches, truncated
+                if truncated:
+                    break
 
-        exact_matches, truncated = _collect_matches(case_sensitive=True)
-        if exact_matches:
+            hit_count = len(match_lines)
+            if 1 <= hit_count <= 5 and not truncated:
+                hit_set = {(rel, ln) for rel, ln, _ in hits}
+                context_used = used
+                expanded: list[str] = []
+                seen_lines: set[tuple[str, int]] = set()
+                for rel, lineno, file_lines in hits:
+                    ctx_start = max(1, lineno - 2)
+                    ctx_end = min(len(file_lines), lineno + 2)
+                    for ln in range(ctx_start, ctx_end + 1):
+                        if (rel, ln) in seen_lines:
+                            continue
+                        raw_text = file_lines[ln - 1].rstrip()[:300]
+                        is_hit = (rel, ln) in hit_set
+                        line_str = f"{rel}:{ln}: {raw_text}" if is_hit else f"{rel}-{ln}- {raw_text}"
+                        if not is_hit:
+                            extra_ctx = len(line_str) + (1 if expanded else 0)
+                            if context_used + extra_ctx > max(0, max_chars - reserve):
+                                continue
+                            context_used += extra_ctx
+                        seen_lines.add((rel, ln))
+                        expanded.append(line_str)
+                if expanded:
+                    return expanded, hit_count, False
+            return match_lines, hit_count, truncated
+
+        exact_lines, exact_hits, truncated = _collect_matches(case_sensitive=True)
+        if exact_lines:
             note = " (truncated to limit)" if truncated else ""
-            header = f"# Matches for {query!r} ({len(exact_matches)} shown{note}):"
-            return (header + "\n" + "\n".join(exact_matches))[:max_chars]
+            header = f"# Matches for {query!r} ({exact_hits} shown{note}):"
+            return (header + "\n" + "\n".join(exact_lines))[:max_chars]
 
-        ci_matches, ci_truncated = _collect_matches(case_sensitive=False)
-        if ci_matches:
+        ci_lines, ci_hits, ci_truncated = _collect_matches(case_sensitive=False)
+        if ci_lines:
             note = " (truncated to limit)" if ci_truncated else ""
             header = (
                 f"# No exact case-sensitive matches for {query!r}; "
-                f"showing case-insensitive matches ({len(ci_matches)} shown{note}):"
+                f"showing case-insensitive matches ({ci_hits} shown{note}):"
             )
-            return (header + "\n" + "\n".join(ci_matches))[:max_chars]
+            return (header + "\n" + "\n".join(ci_lines))[:max_chars]
 
         scope = f" under {path_prefix.strip()!r}" if path_prefix and path_prefix.strip() else ""
         return f"# No matches found for {query!r}{scope}."[:max_chars]

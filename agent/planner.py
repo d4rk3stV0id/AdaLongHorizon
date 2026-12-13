@@ -56,7 +56,7 @@ def _dataclass_schema(model: type, excluded: set[str] | None = None) -> dict[str
     }
 
 
-def plan_response_schema() -> dict[str, Any]:
+def plan_response_schema(max_steps: int | None = None) -> dict[str, Any]:
     """Return the proposal subset of Plan/PlanStep, leaving runtime fields local."""
     step_schema = _dataclass_schema(
         PlanStep, excluded={"status", "attempts", "evidence_refs", "requirement_ids", "completion_conditions", "constraints"},
@@ -74,6 +74,8 @@ def plan_response_schema() -> dict[str, Any]:
         Plan, excluded={"issue_id", "created_at", "plan_id", "version", "objective", "requirement_ids", "revision_reason", "parent_plan_id"},
     )
     plan_schema["properties"]["steps"]["items"] = step_schema
+    if max_steps is not None and not isinstance(max_steps, bool) and max_steps >= 1:
+        plan_schema["properties"]["steps"]["maxItems"] = max_steps
     plan_schema["required"] = ["steps"]
     return plan_schema
 
@@ -216,7 +218,10 @@ class Planner:
             description=issue.description[:4000],
             acceptance_criteria=[item[:500] for item in issue.acceptance_criteria[:20]],
         )
-        schema = plan_response_schema()
+        remaining_llm_after = max(0, budget.max_llm_calls - budget.llm_calls - 1)
+        remaining_tools_for_steps = max(0, budget.max_tool_actions - budget.tool_actions - 1)
+        max_steps = max(1, min(remaining_llm_after, remaining_tools_for_steps))
+        schema = plan_response_schema(max_steps=max_steps)
         estimate = max(1, len(json.dumps({
             "issue": bounded_issue.__dict__,
             "snapshot": {
