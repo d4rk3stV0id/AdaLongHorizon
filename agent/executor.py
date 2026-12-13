@@ -6,7 +6,6 @@ The executor does NOT certify completion (SDD §5.3).
 
 from __future__ import annotations
 
-import ast
 import json
 import re
 from dataclasses import asdict, dataclass, replace
@@ -32,79 +31,6 @@ _EXCERPT_STOPWORDS = frozenset({
     "file", "edit", "line", "lines", "error", "issue", "fix", "bug", "test",
     "tests", "step", "expected", "write", "change", "add", "update", "use",
 })
-
-
-def _format_fn_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-    """Format a compact parameter list for symbol outline headers."""
-    parts: list[str] = [arg.arg for arg in fn.args.posonlyargs]
-    parts.extend(arg.arg for arg in fn.args.args)
-    if fn.args.vararg is not None:
-        parts.append(f"*{fn.args.vararg.arg}")
-    parts.extend(arg.arg for arg in fn.args.kwonlyargs)
-    if fn.args.kwarg is not None:
-        parts.append(f"**{fn.args.kwarg.arg}")
-    sig = ", ".join(parts)
-    if len(sig) > 56:
-        sig = sig[:53].rstrip(", ") + "..."
-    return sig
-
-
-def _python_symbol_outline(content: str, max_chars: int = 1_600) -> str:
-    """Return a compact 1-based symbol outline comment block for a Python file."""
-    if max_chars <= 0 or not content.strip():
-        return ""
-    entries: list[str] = []
-    try:
-        tree = ast.parse(content)
-    except SyntaxError:
-        decl_re = re.compile(r"^(\s*)(class|async\s+def|def)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)")
-        for lineno, raw_line in enumerate(content.splitlines(), start=1):
-            match = decl_re.match(raw_line)
-            if not match:
-                continue
-            indent, kind, name, rest = match.groups()
-            kind_norm = re.sub(r"\s+", " ", kind.strip())
-            sig_part = rest.split(":", 1)[0].strip()
-            prefix = "#   " if indent else "# "
-            entry = f"{prefix}L{lineno}: {kind_norm} {name}{sig_part}"
-            if len(entry) > 90:
-                entry = entry[:87] + "..."
-            entries.append(entry + "\n")
-    else:
-        for node in tree.body:
-            if isinstance(node, ast.ClassDef):
-                end = getattr(node, "end_lineno", None)
-                line_tag = f"L{node.lineno}-L{end}" if isinstance(end, int) and end > node.lineno else f"L{node.lineno}"
-                entries.append(f"# {line_tag}: class {node.name}\n")
-                for child in node.body:
-                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        kw = "async def" if isinstance(child, ast.AsyncFunctionDef) else "def"
-                        entries.append(f"#   L{child.lineno}: {kw} {child.name}({_format_fn_sig(child)})\n")
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                kw = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-                entries.append(f"# L{node.lineno}: {kw} {node.name}({_format_fn_sig(node)})\n")
-
-    if not entries:
-        return ""
-    header = "# --- File symbol outline (1-based lines; use read_file for omitted ranges) ---\n"
-    full = header + "".join(entries)
-    if len(full) <= max_chars:
-        return full
-
-    kept: list[str] = []
-    used = len(header)
-    for idx, entry in enumerate(entries):
-        remaining = len(entries) - idx - 1
-        footer = f"# ... ({remaining} more symbols omitted)\n" if remaining > 0 else ""
-        if used + len(entry) + len(footer) > max_chars:
-            break
-        kept.append(entry)
-        used += len(entry)
-    if not kept:
-        return ""
-    omitted = len(entries) - len(kept)
-    footer = f"# ... ({omitted} more symbols omitted)\n" if omitted > 0 else ""
-    return (header + "".join(kept) + footer)[:max_chars]
 
 
 def _expand_span_window(
@@ -167,7 +93,7 @@ def _expand_line_window(lines: list[str], center_idx: int, window_budget: int) -
 
 
 def _extract_anchored_excerpt(
-    contents: str, budget: int, query_text: str, *, is_python: bool = False, max_windows: int = 3,
+    contents: str, budget: int, query_text: str, *, max_windows: int = 3,
 ) -> tuple[str, int, int, int]:
     """Extract up to ``max_windows`` keyword-anchored line windows within ``budget`` chars."""
     lines = contents.splitlines(keepends=True)
@@ -225,17 +151,11 @@ def _extract_anchored_excerpt(
     if not anchors:
         anchors = [0]
 
-    outline_budget = min(1_600, int(budget * 0.20)) if is_python else 0
-    outline = _python_symbol_outline(contents, max_chars=outline_budget) if outline_budget >= 200 else ""
-
     range_sample = ", ".join(f"{total_lines}-{total_lines}" for _ in anchors)
     reserve_header = len(f"# [EXCERPT: lines {range_sample} of {total_lines}; file truncated to fit budget]\n")
     sep_sample = f"# ... [lines {total_lines}-{total_lines} omitted; use read_file to inspect] ...\n"
     sep_reserve = len(sep_sample) * max(0, len(anchors) - 1)
-    content_budget = budget - reserve_header - len(outline) - sep_reserve
-    if content_budget <= 120 and outline:
-        outline = ""
-        content_budget = budget - reserve_header - sep_reserve
+    content_budget = budget - reserve_header - sep_reserve
     if content_budget <= 120:
         first_idx = anchors[0]
         header = f"# [EXCERPT: lines {first_idx + 1}-{first_idx + 1} of {total_lines}; file truncated to fit budget]\n"
@@ -273,10 +193,10 @@ def _extract_anchored_excerpt(
 
     ranges_str = ", ".join(f"{s + 1}-{e}" for s, e in merged)
     header = f"# [EXCERPT: lines {ranges_str} of {total_lines}; file truncated to fit budget]\n"
-    max_body = max(0, budget - len(header) - len(outline))
+    max_body = max(0, budget - len(header))
     if len(body) > max_body:
         body = body[:max_body]
-    return header + outline + body, merged[0][0] + 1, merged[-1][1], total_lines
+    return header + body, merged[0][0] + 1, merged[-1][1], total_lines
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -325,7 +245,7 @@ def _observed_target_anchors(observations: Any, path: str) -> tuple[list[tuple[i
 
 
 def _extract_line_anchored_excerpt(
-    contents: str, budget: int, anchor_start: int, anchor_end: int, *, is_python: bool = False,
+    contents: str, budget: int, anchor_start: int, anchor_end: int,
 ) -> tuple[str, int, int, int]:
     """Extract a contiguous line window centered around 1-based ``[anchor_start, anchor_end]``."""
     lines = contents.splitlines(keepends=True)
@@ -339,14 +259,8 @@ def _extract_line_anchored_excerpt(
     a_end_idx = clamped_end
     mid_idx = (a_start_idx + a_end_idx - 1) // 2
 
-    outline_budget = min(1_600, int(budget * 0.20)) if is_python else 0
-    outline = _python_symbol_outline(contents, max_chars=outline_budget) if outline_budget >= 200 else ""
-
     reserve_header = len(f"# [EXCERPT: lines {total_lines}-{total_lines} of {total_lines}; file truncated to fit budget]\n")
-    content_budget = budget - reserve_header - len(outline)
-    if content_budget <= 120 and outline:
-        outline = ""
-        content_budget = budget - reserve_header
+    content_budget = budget - reserve_header
     if content_budget <= 120:
         header = f"# [EXCERPT: lines {clamped_start}-{clamped_start} of {total_lines}; file truncated to fit budget]\n"
         body = lines[a_start_idx][:max(0, budget - len(header))]
@@ -362,10 +276,10 @@ def _extract_line_anchored_excerpt(
     end_line = end_idx
     header = f"# [EXCERPT: lines {start_line}-{end_line} of {total_lines}; file truncated to fit budget]\n"
     body = "".join(lines[start_idx:end_idx])
-    max_body = max(0, budget - len(header) - len(outline))
+    max_body = max(0, budget - len(header))
     if len(body) > max_body:
         body = body[:max_body]
-    return header + outline + body, start_line, end_line, total_lines
+    return header + body, start_line, end_line, total_lines
 
 
 def _describe_expected_files(repository: RepositoryAdapter, expected_files: list[str]) -> str:
@@ -624,12 +538,11 @@ class Executor:
             files_left = len(pending) - idx
             file_budget = remaining_chars if files_left == 1 else max(1, remaining_chars // files_left)
             file_budget = min(file_budget, remaining_chars)
-            is_python = path.lower().endswith(".py")
             if read_ranges and len(contents) > min(file_budget, 4_000):
                 obs_start, obs_end = read_ranges[-1]
                 obs_window_budget = min(file_budget, 4_000)
                 excerpt, start_line, end_line, total_lines = _extract_line_anchored_excerpt(
-                    contents, obs_window_budget, obs_start, obs_end, is_python=is_python,
+                    contents, obs_window_budget, obs_start, obs_end,
                 )
                 allocated[path] = excerpt
                 remaining_chars -= len(excerpt)
@@ -642,7 +555,7 @@ class Executor:
                 anchor_start = min(search_lines)
                 anchor_end = min(max(search_lines), anchor_start + 80)
                 excerpt, start_line, end_line, total_lines = _extract_line_anchored_excerpt(
-                    contents, file_budget, anchor_start, anchor_end, is_python=is_python,
+                    contents, file_budget, anchor_start, anchor_end,
                 )
                 allocated[path] = excerpt
                 remaining_chars -= len(excerpt)
@@ -656,7 +569,7 @@ class Executor:
                 remaining_chars -= len(contents)
             else:
                 excerpt, start_line, end_line, total_lines = _extract_anchored_excerpt(
-                    contents, file_budget, query_text, is_python=is_python,
+                    contents, file_budget, query_text,
                 )
                 allocated[path] = excerpt
                 remaining_chars -= len(excerpt)

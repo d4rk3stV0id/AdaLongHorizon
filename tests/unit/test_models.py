@@ -217,8 +217,8 @@ def test_actual_usage_over_budget_is_recorded_before_budget_error():
 
 def test_plan_structural_validation():
     # Valid plan
-    step1 = PlanStep(step_id="step1", objective="Do step 1")
-    step2 = PlanStep(step_id="step2", objective="Do step 2", dependencies=["step1"])
+    step1 = PlanStep(step_id="step1", objective="Do step 1", expected_files=["src/a.py"])
+    step2 = PlanStep(step_id="step2", objective="Do step 2", dependencies=["step1"], expected_files=["src/b.py"])
     plan = Plan(issue_id="issue-1", steps=[step1, step2])
     assert plan.validate() == []
 

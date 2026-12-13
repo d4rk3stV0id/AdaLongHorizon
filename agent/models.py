@@ -148,9 +148,18 @@ class Plan:
     revision_reason: str | None = None
     parent_plan_id: str | None = None
 
-    def validate(self) -> list[str]:
+    def validate(self, *, existing_files: set[str] | frozenset[str] | None = None) -> list[str]:
         """Return a list of validation errors (empty = valid)."""
         errors: list[str] = []
+        existing_norm = (
+            {
+                item.replace("\\", "/").strip().lstrip("./")
+                for item in existing_files
+                if isinstance(item, str) and item.strip()
+            }
+            if existing_files is not None
+            else None
+        )
         if not isinstance(self.issue_id, str) or not self.issue_id:
             errors.append("plan has an invalid issue_id")
         if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
@@ -193,6 +202,11 @@ class Plan:
             paths = step.expected_files if isinstance(step.expected_files, list) else []
             if not isinstance(step.expected_files, list):
                 errors.append(f"step '{step.step_id}' has invalid expected_files")
+            elif step.action_type in MUTATION_ACTION_TYPES and not step.expected_files:
+                errors.append(
+                    f"step '{step.step_id}' uses action_type '{step.action_type}' with empty expected_files; "
+                    "list exact target file paths or omit verification-only steps because tests run automatically after execution"
+                )
             for path in paths:
                 if not isinstance(path, str) or not path.strip():
                     errors.append(f"step '{step.step_id}' has an invalid expected file path")
@@ -202,6 +216,14 @@ class Plan:
                 if (posix_path.is_absolute() or windows_path.is_absolute()
                         or ".." in posix_path.parts or ".." in windows_path.parts):
                     errors.append(f"step '{step.step_id}' has an unsafe expected file path '{path}'")
+                    continue
+                if existing_norm is not None and step.action_type == "write_file":
+                    norm_target = path.replace("\\", "/").strip().lstrip("./")
+                    if norm_target in existing_norm:
+                        errors.append(
+                            f"step '{step.step_id}' uses action_type 'write_file' on existing file '{path}'; "
+                            "use 'edit_file' for existing repository files and reserve 'write_file' strictly for brand-new files"
+                        )
 
         graph = {step.step_id: step.dependencies for step in self.steps}
         visiting: set[str] = set()

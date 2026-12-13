@@ -432,6 +432,89 @@ class RepositoryAdapter:
         """Return a complete patch, including new/deleted files and binary data."""
         return self.runner.diff_workspace()
 
+    def compact_diff(self, changed_files: list[str] | None = None, *, max_chars: int = 1_500) -> str:
+        """Return a bounded, read-only diff summary of modified non-ignored workspace files."""
+        if max_chars <= 0:
+            return ""
+        raw_paths = self.changed_files() if changed_files is None else changed_files
+        allowed_files: list[str] = []
+        for raw in raw_paths:
+            if not isinstance(raw, str):
+                continue
+            norm = raw.replace("\\", "/").strip().lstrip("./")
+            if not norm:
+                continue
+            if any(part in self.IGNORED for part in Path(norm).parts) or norm.endswith((".pyc", ".pyo")):
+                continue
+            if norm not in allowed_files:
+                allowed_files.append(norm)
+        if not allowed_files:
+            return ""
+        allowed_set = set(allowed_files)
+
+        sections: list[str] = []
+        seen_in_diff: set[str] = set()
+        res = self.run_command_raw(["git", "diff", "--unified=1", "--"])
+        if res is not None and res.returncode == 0 and res.stdout.strip():
+            current: list[str] = []
+            raw_sections: list[list[str]] = []
+            for line in res.stdout.splitlines():
+                if line.startswith("diff --git "):
+                    if current:
+                        raw_sections.append(current)
+                    current = [line]
+                elif current or line.strip():
+                    current.append(line)
+            if current:
+                raw_sections.append(current)
+
+            for sec_lines in raw_sections:
+                sec_path = ""
+                for line in sec_lines:
+                    if line.startswith("+++ b/"):
+                        sec_path = line[6:].strip()
+                        break
+                    if line.startswith("--- a/"):
+                        sec_path = line[6:].strip()
+                if not sec_path and sec_lines[0].startswith("diff --git "):
+                    parts = sec_lines[0].split(" b/", 1)
+                    if len(parts) == 2:
+                        sec_path = parts[1].strip()
+                sec_norm = sec_path.replace("\\", "/").strip().lstrip("./")
+                if sec_norm:
+                    if any(part in self.IGNORED for part in Path(sec_norm).parts) or sec_norm.endswith((".pyc", ".pyo")):
+                        continue
+                    if sec_norm not in allowed_set:
+                        continue
+                    seen_in_diff.add(sec_norm)
+                sections.append("\n".join(sec_lines))
+
+        for rel in allowed_files:
+            if rel in seen_in_diff:
+                continue
+            try:
+                target = self._path(rel)
+                if not target.is_file() or target.stat().st_size > self.max_file_bytes:
+                    continue
+                raw_bytes = target.read_bytes()
+                if b"\x00" in raw_bytes:
+                    continue
+                text = raw_bytes.decode("utf-8")
+            except (RepositoryError, OSError, UnicodeDecodeError):
+                continue
+            file_lines = text.splitlines()
+            added_lines = [f"+{ln}" for ln in file_lines[:60]]
+            block = f"--- /dev/null\n+++ b/{rel}\n" + "\n".join(added_lines)
+            sections.append(block)
+
+        summary = "\n".join(sections).strip()
+        if not summary:
+            return ""
+        suffix = "\n# ... (diff truncated)"
+        if len(summary) > max_chars:
+            summary = summary[: max(0, max_chars - len(suffix))].rstrip() + suffix
+        return summary
+
     def checkpoint(self) -> dict[str, str | None]:
         return {"commit": self.git(["rev-parse", "HEAD"]) or None,
                 "status": self.git(["status", "--porcelain", "--untracked-files=all"])}

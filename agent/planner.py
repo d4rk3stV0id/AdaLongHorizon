@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import MISSING, asdict, fields, is_dataclass, replace
 from enum import Enum
+from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
 
 from .llm.base import LLMProvider, LLMResponse
@@ -96,6 +97,8 @@ class Planner:
         contract: BoundedExecutionContract | None = None,
     ) -> Plan:
         state.transient["context_mode"] = self.context_mode
+        if int(state.transient.get("round_index", 1)) <= 1:
+            state.transient.pop("prior_round_diff_summary", None)
         if state.plan is not None:
             state.transient["active_target_files"] = sorted({
                 path for step in state.plan.steps for path in step.expected_files
@@ -289,7 +292,7 @@ class Planner:
 
         try:
             plan = self._parse_plan_response(issue, response)
-            errors = plan.validate()
+            errors = plan.validate(existing_files=self._existing_snapshot_files(plan, snapshot))
             if errors:
                 raise PlanValidationError("Invalid generated plan: " + "; ".join(errors))
             self._validate_budget_feasibility(plan, budget)
@@ -299,6 +302,32 @@ class Planner:
             self._mark_plan_invalid(state, str(exc))
             raise
         return plan
+
+    @staticmethod
+    def _existing_snapshot_files(plan: Plan, snapshot: RepositorySnapshot) -> set[str]:
+        """Return known existing repository paths, checking disk when snapshot hit its cap."""
+        existing = set(snapshot.files)
+        if len(snapshot.files) >= 2500 and snapshot.root:
+            try:
+                root_resolved = Path(snapshot.root).resolve(strict=True)
+            except OSError:
+                return existing
+            for step in plan.steps:
+                if step.action_type != "write_file" or not isinstance(step.expected_files, list):
+                    continue
+                for rel in step.expected_files:
+                    if not isinstance(rel, str) or not rel.strip():
+                        continue
+                    rel_path = Path(rel)
+                    if rel_path.is_absolute() or ".." in rel_path.parts:
+                        continue
+                    try:
+                        candidate = (root_resolved / rel_path).resolve()
+                        if candidate.is_relative_to(root_resolved) and candidate.is_file():
+                            existing.add(candidate.relative_to(root_resolved).as_posix())
+                    except OSError:
+                        continue
+        return existing
 
     @staticmethod
     def _parse_plan_response(issue: IssueSpec, response: LLMResponse | dict | Plan) -> Plan:

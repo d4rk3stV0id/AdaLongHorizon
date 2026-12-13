@@ -153,6 +153,7 @@ class Orchestrator:
         initial_observations: list[dict[str, Any]] | None = None,
         prior_round_feedback: str | None = None,
         modified_files_summary: list[str] | None = None,
+        prior_round_diff_summary: str | None = None,
     ) -> tuple[TaskState, ObservationBundle]:
         task_id = uuid4().hex
         created_telemetry = telemetry is None
@@ -171,6 +172,7 @@ class Orchestrator:
                     initial_observations=initial_observations,
                     prior_round_feedback=prior_round_feedback,
                     modified_files_summary=modified_files_summary,
+                    prior_round_diff_summary=prior_round_diff_summary,
                 )
             else:
                 with self.store.task_lock(persistent_state.task_id):
@@ -180,6 +182,7 @@ class Orchestrator:
                         initial_observations=initial_observations,
                         prior_round_feedback=prior_round_feedback,
                         modified_files_summary=modified_files_summary,
+                        prior_round_diff_summary=prior_round_diff_summary,
                     )
             if created_telemetry:
                 collector.write_summary()
@@ -194,6 +197,7 @@ class Orchestrator:
         initial_observations: list[dict[str, Any]] | None = None,
         prior_round_feedback: str | None = None,
         modified_files_summary: list[str] | None = None,
+        prior_round_diff_summary: str | None = None,
     ) -> tuple[TaskState, ObservationBundle]:
         state = TaskState(
             issue,
@@ -210,6 +214,8 @@ class Orchestrator:
             state.transient["prior_round_feedback"] = prior_round_feedback
         if modified_files_summary:
             state.transient["modified_files_summary"] = list(modified_files_summary)
+        if round_id > 1 and prior_round_diff_summary:
+            state.transient["prior_round_diff_summary"] = prior_round_diff_summary
         if persistent_state is not None and persistent_state.rounds:
             previous_verification = persistent_state.rounds[-1].verification_result
             state.transient["last_verification_failed"] = previous_verification != "verified"
@@ -759,7 +765,13 @@ class Orchestrator:
             ]
             tools_before = shared_budget.tool_actions
             diff_before = self._workspace_diff_signature()
-            modified_summary = sorted(dict.fromkeys([*progress.artifacts, *self._workspace_changed_files()]))
+            changed_before = self._workspace_changed_files()
+            modified_summary = sorted(dict.fromkeys([*progress.artifacts, *changed_before]))
+            prior_round_diff = (
+                self.repository.compact_diff(changed_before, max_chars=1_500)
+                if contract.round_id > 1 and changed_before
+                else None
+            )
             state, observations = self.run(
                 contract.to_issue(progress.issue), shared_budget, persistent_state=progress,
                 round_id=contract.round_id, contract=contract, telemetry=telemetry,
@@ -767,6 +779,7 @@ class Orchestrator:
                 initial_observations=accumulated_observations,
                 prior_round_feedback=prior_round_feedback,
                 modified_files_summary=modified_summary,
+                prior_round_diff_summary=prior_round_diff,
             )
             rounds.append((state, observations))
             diff_after = self._workspace_diff_signature()

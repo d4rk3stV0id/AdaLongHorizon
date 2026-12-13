@@ -13,7 +13,7 @@ import pytest
 
 from agent.benchmarks import swebench
 from agent.errors import ActionValidationError, LLMConnectionError, RepositoryError
-from agent.executor import Executor, _python_symbol_outline
+from agent.executor import Executor
 from agent.llm.base import LLMResponse
 from agent.llm.gemini import GeminiProvider
 from agent.llm.ollama import ACTION_RESPONSE_SCHEMA, OllamaProvider, action_response_schema
@@ -35,11 +35,11 @@ from agent.models import (
     ToolResult,
 )
 from agent.orchestrator import Orchestrator
-from agent.planner import Planner
+from agent.planner import PlanValidationError, Planner
 from agent.replanning import ReplanDecisionKind, ReplanningController
 from agent.tools.command_runner import CommandRunner
 from agent.tools.repository import RepositoryAdapter
-from agent.verifier import Verifier
+from agent.verifier import HostTestStatus, Verifier
 
 
 # ---------------------------------------------------------------------------
@@ -559,15 +559,19 @@ def test_orchestrator_fallback_test_command_uses_sys_executable(git_repo: Path):
                     "objective": "Update app.py",
                     "dependencies": [],
                     "expected_files": ["app.py"],
-                    "action_type": "write_file",
-                    "acceptance_checks": ["written"],
+                    "action_type": "edit_file",
+                    "acceptance_checks": ["updated"],
                     "risk_level": "low",
                     "estimated_cost": 1,
                 }],
             }
 
         def propose_action(self, issue, step, snapshot, state):
-            return {"type": "write_file", "path": "app.py", "content": "x = 2\n"}
+            return {
+                "type": "edit_file",
+                "path": "app.py",
+                "edits": [{"old_text": "x = 1", "new_text": "x = 2"}],
+            }
 
     orchestrator = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama"), SingleWriteProvider())
     seen_commands: list[list[str]] = []
@@ -722,18 +726,17 @@ def test_python_symbol_outline_multi_window_excerpt_and_non_py_invariance(tmp_pa
 
     cap = CaptureProvider()
 
-    # Check vector.py multi-window + outline
+    # Check vector.py multi-window excerpt without unseen symbol outline bait
     issue_vec = IssueSpec("Fix Vector.__add__", "Update __add__ and _check_vector in vector.py")
     step_vec = PlanStep("s1", "Edit Vector.__add__", expected_files=["vector.py"], action_type="edit_file")
     state_vec = TaskState(issue_vec, plan=Plan(issue_vec.issue_id, [step_vec]), budget=BudgetLedger(max_token_estimate=200_000))
     Executor(repo, cap).execute_next(state_vec, repo.inspect(), ObservationBundle(state_vec.task_id))
     vec_excerpt = cap.snaps[-1].target_file_contents["vector.py"]
-    assert len(vec_excerpt) <= 12_000
+    assert 10_000 < len(vec_excerpt) <= 12_000
     assert vec_excerpt.startswith("# [EXCERPT: lines ")
-    assert "# --- File symbol outline (1-based lines; use read_file for omitted ranges) ---" in vec_excerpt
-    assert "# L1-" in vec_excerpt and "class Vector" in vec_excerpt
-    assert "def __add__(self, other)" in vec_excerpt
-    assert "def _check_vector(other)" in vec_excerpt
+    assert "File symbol outline" not in vec_excerpt
+    assert "# L1-" not in vec_excerpt
+    assert "#   L" not in vec_excerpt
     assert "\n    def __add__(self, other):\n" in vec_excerpt
     assert "\ndef _check_vector(other):\n" in vec_excerpt
     assert "# ... [lines " in vec_excerpt
@@ -757,6 +760,7 @@ def test_python_symbol_outline_multi_window_excerpt_and_non_py_invariance(tmp_pa
     Executor(repo, cap).execute_next(state_fld, repo.inspect(), ObservationBundle(state_fld.task_id))
     fld_excerpt = cap.snaps[-1].target_file_contents["fields.py"]
     assert len(fld_excerpt) <= 12_000
+    assert "File symbol outline" not in fld_excerpt
     assert "class Field:\n    def __deepcopy__(self, memo):" in fld_excerpt
 
     # Check small .py unchanged (no outline) and >12k .txt has no Python outline
@@ -773,9 +777,285 @@ def test_python_symbol_outline_multi_window_excerpt_and_non_py_invariance(tmp_pa
     assert len(txt_excerpt) <= 12_000
     assert "File symbol outline" not in txt_excerpt
 
-    # SyntaxError fallback still produces a bounded 1-based outline
-    broken_py = "class Broken:\n    def ok(self):\n        pass\ndef bad(\n"
-    fallback_outline = _python_symbol_outline(broken_py, max_chars=400)
-    assert "# L1: class Broken" in fallback_outline
-    assert "#   L2: def ok(self)" in fallback_outline
-    assert len(fallback_outline) <= 400
+
+# ---------------------------------------------------------------------------
+# 8. Target Validation, Outline-Free Excerpts, & Round 2+ Diff Continuity
+# ---------------------------------------------------------------------------
+
+
+def test_plan_validation_rejects_empty_expected_files_on_mutations():
+    issue = IssueSpec("Fix bug", "Fix bug in src/app.py")
+    snapshot = RepositorySnapshot(".", ["src/app.py"], {}, "clean", None, "clean", None)
+
+    for action_type in ("edit_file", "write_file"):
+        bad_plan = Plan(issue.issue_id, [
+            PlanStep("s1", "Run tests", expected_files=[], action_type=action_type),
+        ])
+        errors = bad_plan.validate()
+        assert any("empty expected_files" in err and "tests run automatically" in err for err in errors)
+
+        class EmptyExpectedProvider:
+            def propose_plan(self, *args):
+                return {
+                    "steps": [{
+                        "step_id": "s1",
+                        "objective": "Run tests",
+                        "dependencies": [],
+                        "expected_files": [],
+                        "action_type": action_type,
+                        "acceptance_checks": ["passes"],
+                        "risk_level": "low",
+                        "estimated_cost": 1,
+                    }],
+                }
+
+        with pytest.raises(PlanValidationError, match="empty expected_files"):
+            Planner(EmptyExpectedProvider()).create_plan(issue, snapshot, TaskState(issue))
+
+    # search_code with empty expected_files remains valid
+    search_plan = Plan(issue.issue_id, [
+        PlanStep("s1", "Search symbol", expected_files=[], action_type="search_code"),
+    ])
+    assert search_plan.validate() == []
+
+
+def test_plan_validation_rejects_write_file_on_existing_files_only(tmp_path: Path):
+    issue = IssueSpec("Fix bug", "Fix bug in django/template/base.py")
+    existing = "django/template/base.py"
+    snapshot = RepositorySnapshot(str(tmp_path), [existing], {}, "clean", None, "clean", None)
+
+    class PlanProvider:
+        def __init__(self, action_type: str, target: str):
+            self.action_type = action_type
+            self.target = target
+
+        def propose_plan(self, *args):
+            return {
+                "steps": [{
+                    "step_id": "s1",
+                    "objective": "Update target",
+                    "dependencies": [],
+                    "expected_files": [self.target],
+                    "action_type": self.action_type,
+                    "acceptance_checks": ["updated"],
+                    "risk_level": "low",
+                    "estimated_cost": 1,
+                }],
+            }
+
+    # Reject write_file targeting an existing file
+    with pytest.raises(PlanValidationError, match="edit_file.*existing repository files"):
+        Planner(PlanProvider("write_file", existing)).create_plan(issue, snapshot, TaskState(issue))
+
+    # Allow write_file on a brand-new file and edit_file on an existing file
+    new_plan = Planner(PlanProvider("write_file", "django/template/new_helper.py")).create_plan(
+        issue, snapshot, TaskState(issue),
+    )
+    assert new_plan.validate(existing_files=set(snapshot.files)) == []
+    edit_plan = Planner(PlanProvider("edit_file", existing)).create_plan(
+        issue, snapshot, TaskState(issue),
+    )
+    assert edit_plan.validate(existing_files=set(snapshot.files)) == []
+
+    # ReplanningController.validate_candidate also rejects write_file on existing files
+    contract = BoundedExecutionContract("t1", 1, issue.issue_id, "fix", ["R1"], ["passes"], [], [])
+    controller = ReplanningController(AgentConfig(workspace=str(tmp_path)), Verifier())
+    bad_candidate = Plan(issue.issue_id, [
+        PlanStep("s2", "Overwrite existing", expected_files=[existing], action_type="write_file"),
+    ])
+    candidate_errors = controller.validate_candidate(
+        bad_candidate, TaskState(issue), contract, snapshot,
+    )
+    assert any("use 'edit_file'" in err for err in candidate_errors)
+
+    # Planner prompts instruct edit_file for existing files and automatic tests
+    for mode in ("baseline", "compact", "adaptive"):
+        state = TaskState(issue)
+        state.transient["context_mode"] = mode
+        if mode == "adaptive":
+            state.transient["adaptive_tier"] = 0
+        prompt = OllamaProvider.build_plan_messages(issue, snapshot, state, state.budget)[1]["content"]
+        assert "never write_file" in prompt
+        assert "never emit a write_file or edit_file step to run tests" in prompt
+
+
+def test_line_anchored_excerpt_omits_symbol_outline_and_reclaims_budget(tmp_path: Path):
+    lines = ["class Estimator:\n", "    def fit(self, X):\n", "        return self\n"]
+    for idx in range(1, 560):
+        lines.append(f"    # padding line {idx:04d} padding padding padding\n")
+    lines.extend([
+        "    def __getitem__(self, item):\n",
+        "        return self.steps[item]\n",
+        "    def __len__(self):\n",
+        "        return len(self.steps)\n",
+    ])
+    src = "".join(lines)
+    assert len(src) > 24_000
+    (tmp_path / "pipeline.py").write_text(src, encoding="utf-8")
+
+    repo = RepositoryAdapter(tmp_path)
+    issue = IssueSpec("Fix __len__", "Pipeline.__len__ missing")
+    step = PlanStep("s1", "Edit __len__", expected_files=["pipeline.py"], action_type="edit_file")
+    state = TaskState(issue, plan=Plan(issue.issue_id, [step]), budget=BudgetLedger(max_token_estimate=200_000))
+    state.transient["inspection_observations"] = [{
+        "key": "search_code:def __getitem__:pipeline.py:25",
+        "action_type": "search_code",
+        "target": "def __getitem__",
+        "summary": "pipeline.py:562:     def __getitem__(self, item):",
+    }]
+    captured: list[RepositorySnapshot] = []
+
+    class CaptureProvider:
+        def propose_action(self, i_arg, st_arg, sn_arg, s_arg):
+            captured.append(sn_arg)
+            return {"type": "finish", "message": "done"}
+
+    Executor(repo, CaptureProvider()).execute_next(state, repo.inspect(), ObservationBundle(state.task_id))
+    excerpt = captured[0].target_file_contents["pipeline.py"]
+    assert 10_000 < len(excerpt) <= 12_000
+    assert "File symbol outline" not in excerpt
+    assert "# L1-" not in excerpt
+    assert "def __len__(self):" in excerpt
+
+
+def test_round2_workspace_diff_awareness_and_round1_adaptive_invariance(git_repo: Path):
+    (git_repo / "pkg").mkdir()
+    (git_repo / "pkg" / "mod.py").write_text("def calc(x):\n    return x\n", encoding="utf-8")
+    (git_repo / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths=['tests']\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+    # 1. RepositoryAdapter.compact_diff excludes __pycache__/.pyc, caps at 1,500 chars, and ignores .ada_artifacts
+    (git_repo / "pkg" / "__pycache__").mkdir()
+    (git_repo / "pkg" / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"\x00\x01junk")
+    (git_repo / "pkg" / "mod.py").write_text(
+        "def calc(x):\n" + "".join(f"    v_{i} = {i}  # long diff filler line\n" for i in range(90)),
+        encoding="utf-8",
+    )
+    repo = RepositoryAdapter(git_repo)
+    assert not (git_repo / ".ada_artifacts").exists()
+    compact = repo.compact_diff(["pkg/__pycache__/mod.cpython-312.pyc", "pkg/mod.py"], max_chars=1_500)
+    assert "__pycache__" not in compact
+    assert ".pyc" not in compact
+    assert len(compact) <= 1_500
+    assert compact.endswith("# ... (diff truncated)")
+    assert not (git_repo / ".ada_artifacts").exists()
+
+    # Reset workspace clean for 2-round orchestrator tests
+    subprocess.run(["git", "checkout", "--", "pkg/mod.py"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+    # 2. 2-round edit -> syntax-repair flow injects bounded diff ONLY on Round 2+ and preserves adaptive tier-0 == compact
+    seen_round_states: list[tuple[int, str | None, list[dict[str, str]], list[dict[str, str]]]] = []
+
+    class TwoRoundRepairProvider:
+        def __init__(self):
+            self.round_idx = 0
+
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            self.round_idx += 1
+            c_state = TaskState(issue, status=state.status, completed_steps=list(state.completed_steps), budget=budget)
+            c_state.transient = {**state.transient, "context_mode": "compact"}
+            a_state = TaskState(issue, status=state.status, completed_steps=list(state.completed_steps), budget=budget)
+            a_state.transient = {**state.transient, "context_mode": "adaptive", "adaptive_tier": 0}
+            seen_round_states.append((
+                self.round_idx,
+                state.transient.get("prior_round_diff_summary"),
+                OllamaProvider.build_plan_messages(issue, snapshot, c_state, budget),
+                OllamaProvider.build_plan_messages(issue, snapshot, a_state, budget),
+            ))
+            return {"steps": [{
+                "step_id": f"edit-r{self.round_idx}",
+                "objective": "Update calc in pkg/mod.py",
+                "dependencies": [],
+                "expected_files": ["pkg/mod.py"],
+                "action_type": "edit_file",
+                "acceptance_checks": ["edited"],
+                "risk_level": "low",
+                "estimated_cost": 1,
+            }]}
+
+        def propose_action(self, issue, step, snapshot, state):
+            if step.step_id == "edit-r1":
+                return {
+                    "type": "edit_file",
+                    "path": "pkg/mod.py",
+                    "edits": [{"old_text": "def calc(x):\n    return x", "new_text": "def calc(x)\n    return x + 1"}],
+                }
+            return {
+                "type": "edit_file",
+                "path": "pkg/mod.py",
+                "edits": [{"old_text": "def calc(x)\n    return x + 1", "new_text": "def calc(x):\n    return x + 1"}],
+            }
+
+    orch = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama", max_rounds=4, context_mode="adaptive"), TwoRoundRepairProvider())
+    orch.repository.run_command = lambda args, timeout=None: ToolResult(
+        "run_command", False, stderr="ModuleNotFoundError: No module named 'missing_dep'", exit_code=2,
+    )
+    progress, rounds = orch.run_persistent(IssueSpec("Fix calc", "Fix calc in pkg/mod.py", ["calc works"]))
+    assert len(rounds) == 2
+    assert rounds[1][1].audit_result.verified is False
+    assert progress.rounds[1].host_test_status == HostTestStatus.ENV_UNAVAILABLE.value
+
+    r1_idx, r1_diff, r1_compact_msgs, r1_adaptive_msgs = seen_round_states[0]
+    r2_idx, r2_diff, r2_compact_msgs, r2_adaptive_msgs = seen_round_states[1]
+    assert r1_idx == 1 and r1_diff is None
+    assert r1_compact_msgs == r1_adaptive_msgs
+    assert "Prior Round Workspace Diff" not in r1_compact_msgs[1]["content"]
+
+    assert r2_idx == 2 and r2_diff is not None and len(r2_diff) <= 1_500
+    assert r2_compact_msgs == r2_adaptive_msgs
+    r2_prompt = r2_compact_msgs[1]["content"]
+    assert "Prior Round Workspace Diff" in r2_prompt
+    assert "preserve valid edits" in r2_prompt
+    assert "def calc(x)" in r2_prompt
+
+    # 3. Read-only R1 (no workspace changes) must NOT inject Prior Round Workspace Diff on R2
+    subprocess.run(["git", "checkout", "--", "pkg/mod.py"], cwd=git_repo, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    ro_prompts: list[str] = []
+
+    class ReadOnlyThenEditProvider:
+        def __init__(self):
+            self.round_idx = 0
+
+        def propose_plan(self, issue, snapshot, state, budget, schema):
+            self.round_idx += 1
+            ro_prompts.append(OllamaProvider.build_plan_messages(issue, snapshot, state, budget)[1]["content"])
+            if self.round_idx == 1:
+                return {"steps": [{
+                    "step_id": "inspect",
+                    "objective": "Read pkg/mod.py",
+                    "dependencies": [],
+                    "expected_files": ["pkg/mod.py"],
+                    "action_type": "read_file",
+                    "acceptance_checks": ["read"],
+                    "risk_level": "low",
+                    "estimated_cost": 1,
+                }]}
+            return {"steps": [{
+                "step_id": "edit",
+                "objective": "Edit pkg/mod.py",
+                "dependencies": [],
+                "expected_files": ["pkg/mod.py"],
+                "action_type": "edit_file",
+                "acceptance_checks": ["edited"],
+                "risk_level": "low",
+                "estimated_cost": 1,
+            }]}
+
+        def propose_action(self, issue, step, snapshot, state):
+            if step.action_type == "read_file":
+                return {"type": "read_file", "path": "pkg/mod.py", "start_line": 1, "end_line": 5}
+            return {
+                "type": "edit_file",
+                "path": "pkg/mod.py",
+                "edits": [{"old_text": "return x", "new_text": "return x + 2"}],
+            }
+
+    orch_ro = Orchestrator(AgentConfig(workspace=str(git_repo), provider="ollama", max_rounds=4), ReadOnlyThenEditProvider())
+    orch_ro.repository.run_command = lambda args, timeout=None: ToolResult(
+        "run_command", False, stderr="ModuleNotFoundError: No module named 'missing_dep'", exit_code=2,
+    )
+    _, ro_rounds = orch_ro.run_persistent(IssueSpec("Fix calc", "Inspect then edit", ["calc works"]))
+    assert len(ro_rounds) == 2
+    assert "Prior Round Workspace Diff" not in ro_prompts[0]
+    assert "Prior Round Workspace Diff" not in ro_prompts[1]

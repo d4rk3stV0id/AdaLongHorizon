@@ -29,6 +29,7 @@ class CommandRunner:
             ["status", "--short", "--branch"],
             ["status", "--porcelain", "--untracked-files=all"],
             ["diff", "--"],
+            ["diff", "--unified=1", "--"],
             ["rev-parse", "HEAD"],
         ):
             raise RepositoryError("only fixed read-only Git inspection commands are permitted")

@@ -18,7 +18,7 @@ def _plan_json():
         "objective": "Add the utility function",
         "dependencies": [],
         "expected_files": ["src/example.py"],
-        "action_type": "write_file",
+        "action_type": "edit_file",
         "acceptance_checks": ["function exists"],
         "risk_level": "low",
         "estimated_cost": 1,

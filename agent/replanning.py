@@ -218,7 +218,7 @@ class ReplanningController:
         *,
         outcome: ExecutionOutcome | None = None,
     ) -> list[str]:
-        errors = candidate.validate()
+        errors = candidate.validate(existing_files=set(snapshot.files))
         if candidate.issue_id != contract.issue_id:
             errors.append("candidate plan has a different issue")
         if candidate.requirement_ids and candidate.requirement_ids != contract.requirement_ids:

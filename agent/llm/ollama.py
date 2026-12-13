@@ -351,6 +351,22 @@ def _observation_memory_block(
     return "\n" + "\n\n".join(sections) + "\n"
 
 
+def _prior_round_diff_block(state: TaskState, *, limit: int = 1_500) -> str:
+    """Render bounded prior-round workspace diff continuity for Round 2+ planning."""
+    raw = state.transient.get("prior_round_diff_summary")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    text = raw.strip()
+    suffix = "\n# ... (diff truncated)"
+    if len(text) > limit:
+        text = text[: max(0, limit - len(suffix))].rstrip() + suffix
+    return (
+        "\nPrior Round Workspace Diff (existing workspace edits from earlier rounds are already applied on disk—"
+        "preserve valid edits and only modify or extend what is still needed rather than reverting them):\n"
+        f"{text}\n"
+    )
+
+
 def _compact_action_messages(
     issue: IssueSpec, step: PlanStep, snapshot: RepositorySnapshot, state: TaskState,
 ) -> list[dict[str, str]]:
@@ -429,6 +445,7 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
     }
     obs_limit = 2000 if tier >= 2 else 3000 if tier == 1 else 4000
     obs_block = _observation_memory_block(state, limit=obs_limit)
+    diff_block = _prior_round_diff_block(state, limit=1_500)
     files_text = "\n".join(files) if files else "None"
     user_prompt = (
         f"Issue title: {issue.title}\nIssue description: {description}\n"
@@ -439,13 +456,15 @@ def _compact_plan_messages(issue: IssueSpec, snapshot: RepositorySnapshot, state
         f"Project instructions:\n{instructions}\n\n"
         f"Test command: {json.dumps(snapshot.test_command)}\nGit status: {_compact_text(snapshot.git_status, 900)}\n"
         f"{obs_block}"
+        f"{diff_block}"
         "Ground the plan in the issue, available files, and instructions. Plan only pending requirements; absent paths are new files. "
         "Edit the relevant repository source files directly; do NOT create standalone reproduction scripts (such as reproduce_issue.py) "
         "because the Executor cannot run arbitrary scripts and untracked scripts pollute the patch. "
         "Available read-only inspection actions: read_file(path, start_line, end_line) and search_code(query, path_prefix, max_matches). "
         "If the target file and exact edit are already clear from context, plan edit_file directly without wasting calls on inspection; "
         "if the target file/symbol is uncertain or truncated, plan 1-2 focused search_code/read_file steps first, then edit in the next step or next round. "
-        "Use small file mutation steps, edit_file for localized changes, write_file for new/full replacement files. "
+        "Use small file mutation steps with exact non-empty expected_files: always use edit_file (never write_file) for existing files, and reserve write_file strictly for brand-new files. "
+        "Verification and tests run automatically after steps—never emit a write_file or edit_file step to run tests. "
         "Dependencies must refer to step IDs in this plan. Return only the object matching the provided JSON Schema."
     )
     if replanning:
@@ -800,6 +819,7 @@ class OllamaProvider:
             for path, text in list(snapshot.instructions.items())[:8]
         )[:16000] or "None"
         obs_block = _observation_memory_block(state, limit=12000)
+        diff_block = _prior_round_diff_block(state, limit=1_500)
         user_prompt = (
             f"Issue title: {issue.title}\n"
             f"Issue description: {issue.description}\n"
@@ -811,7 +831,8 @@ class OllamaProvider:
             f"Project instructions:\n{instructions}\n\n"
             f"Test command: {json.dumps(snapshot.test_command)}\n"
             f"Git status: {snapshot.git_status[:2000]}\n"
-            f"{obs_block}\n"
+            f"{obs_block}"
+            f"{diff_block}\n"
             "Ground the plan in the issue, acceptance criteria, available files, and instructions. "
             "When durable verified context is present, plan only its pending requirements and do not repeat completed work. "
             "Treat any path absent from the available file list as a proposed new file, not as an existing file. "
@@ -821,8 +842,9 @@ class OllamaProvider:
             "Read-only inspection actions available when needed: read_file (path, start_line, end_line) and search_code (query, path_prefix, max_matches). "
             "If the target file and exact edit are already clear from context, plan edit_file directly without wasting calls on inspection; "
             "if the target file/symbol is uncertain or truncated, plan 1-2 focused search_code/read_file steps first, then edit in the next step or next round. "
-            "Set action_type to edit_file for localized changes "
-            "to files listed as available, and write_file for new files or intentional full replacements. "
+            "Set action_type to edit_file (never write_file) for existing files listed as available, "
+            "reserve write_file strictly for brand-new files, and always list exact non-empty expected_files on mutation steps. "
+            "Verification and tests run automatically after steps—never emit a write_file or edit_file step to run tests. "
             "Dependencies must refer to step IDs in this plan. "
             "Plan implementation and test changes separately when both are required. "
             "Return only the object matching the provided JSON Schema."
