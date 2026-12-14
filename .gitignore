@@ -29,6 +29,7 @@ htmlcov/
 
 # AdaLongHorizon generated local artifacts
 .ada_artifacts/
+scripts/
 
 # Downloaded dataset and provider caches
 .hf-cache/
