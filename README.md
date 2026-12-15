@@ -52,8 +52,11 @@ and an installed model. Optional Gemini and SWE-bench features install via the
 py -m pip install -e ".[dev]"
 ```
 
-The package exposes the `ada-agent` console entry point. The examples below
-use `py -m agent`, which works directly from a checkout.
+The package exposes two console entry points: `ada-agent` (`agent.__main__`,
+for demos and smoke tests) and `ada-cli` (`agent.cli`, for the configurable
+Typer + Rich CLI). Install them into an existing environment without network
+package resolution via `pip install --no-deps --no-build-isolation -e .`, or
+run directly from a checkout with `py -m agent` / `py -m agent.cli`.
 
 ## Quick start
 
@@ -71,6 +74,82 @@ Choose the alternate deterministic task:
 
 ```powershell
 py -m agent demo --task normalize
+```
+
+## Interactive CLI (`agent.cli`)
+
+The `agent.cli` package provides a configurable `typer` + `rich` CLI alongside
+the existing `agent.__main__` (`ada-agent`) entry point. Invoke it directly via
+`.\.venv\Scripts\python.exe -m agent.cli` (or `ada-cli` after
+`pip install --no-deps --no-build-isolation -e .`).
+
+### Configuration (`config show`, `config wizard`, `config validate`)
+
+Configuration resolves with explicit precedence:
+**CLI flags > environment variables > `ada.toml` > `AgentConfig` defaults**.
+`config show` and `config validate` check provider readiness offline and report
+`GEMINI_API_KEY` status as `set`/`unset` without ever printing the key value.
+
+```powershell
+# Interactive wizard generating a UTF-8 (no BOM) ada.toml file
+.\.venv\Scripts\python.exe -m agent.cli config wizard --workspace . --output ada.toml
+
+# Inspect effective settings, per-field source provenance, and redacted env readiness
+.\.venv\Scripts\python.exe -m agent.cli config show --workspace .
+
+# Validate ada.toml schema, workspace path, and provider key readiness offline
+.\.venv\Scripts\python.exe -m agent.cli config validate --workspace .
+```
+
+Example `ada.toml` produced by `config wizard` (`compact-ll` preset):
+
+```toml
+# AdaLongHorizon configuration (preset=compact-ll)
+
+# Provider & Model
+provider = "gemini"
+llm_model = "gemini-3.5-flash-lite"
+gemini_thinking_level = "medium"
+
+# Context & Role Routing
+context_mode = "compact"
+planner_thinking = "low"
+executor_thinking = "low"
+
+# Budgets & Timeouts
+max_token_estimate = 60000
+max_rounds = 6
+max_replans = 2
+```
+
+### Running Tasks (`run`)
+
+Available presets: `compact-ll` (recommended Gemini default), `adaptive-ll`,
+`compact-lh`, `local-ollama`, and `deterministic` (offline, zero LLM calls).
+The live dashboard streams round/stage progress, `adaptive_tier`, token budget
+usage, AVEs, and an honest verification badge (`internal_verified=False`
+whenever `host_test_status` is `ENV_UNAVAILABLE` or `TEST_FAILED`).
+
+```powershell
+# Preview resolved configuration without executing
+.\.venv\Scripts\python.exe -m agent.cli run "Fix parser edge case" --preset compact-ll --dry-run
+
+# Run offline with the deterministic preset
+.\.venv\Scripts\python.exe -m agent.cli run "Add multiply function" --workspace . --preset deterministic
+```
+
+### Run Inspection & Benchmark Wrappers (`status`, `inspect`, `benchmark`)
+
+```powershell
+# List recent executions and inspect the latest run's overview, stage tokens, and timeline
+.\.venv\Scripts\python.exe -m agent.cli status --workspace . --limit 20
+.\.venv\Scripts\python.exe -m agent.cli inspect --latest --workspace .
+
+# Read-only benchmark inventory and thin wrappers around trials/analysis
+.\.venv\Scripts\python.exe -m agent.cli benchmark list
+.\.venv\Scripts\python.exe -m agent.cli benchmark run --spec <spec.json> [--output <dir>] [--allow-dirty]
+.\.venv\Scripts\python.exe -m agent.cli benchmark summarize --experiment <exp-dir> [--evaluation <eval-dir>] --output <out-dir>
+.\.venv\Scripts\python.exe -m agent.cli benchmark compare --baseline <base-dir> --optimized <opt-dir> --output <out-dir>
 ```
 
 ## Architecture
@@ -424,6 +503,16 @@ Local grading requires Docker and substantial disk/RAM/CPU resources; see the
 official setup guide before running it. No benchmark evaluation is performed
 by the unit tests.
 
+### Paper Artifact Exports
+
+Regenerate the deterministic `frozen_manifest.json`, Markdown/LaTeX tables
+(`tables.md`, `tables.tex`), and vector SVG figures (`figures/*.svg`) from
+frozen `.ada_artifacts/` cohorts via:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/export_paper_artifacts.py --output docs/paper_exports
+```
+
 ## Testing
 
 The repository configures pytest to use importlib import mode, so the normal
@@ -446,6 +535,7 @@ behavior, and normalized telemetry persistence and failure isolation.
 agent/
   __main__.py              CLI demos and smoke tests
   artifacts.py             artifact root and state path resolution
+  cli/                     Typer + Rich interactive CLI, TOML config, live dashboard, and run inspection
   config.py                environment variable configuration loading
   context.py               adaptive context tier resolution
   errors.py                domain and provider exception hierarchy

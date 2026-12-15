@@ -300,11 +300,13 @@ def test_end_to_end_export_on_synthetic_fixtures_is_deterministic(tmp_path: Path
         assert p1.is_file() and p2.is_file()
         assert p1.read_bytes() == p2.read_bytes(), f"Non-deterministic output for {rel}"
 
-    # Validate SVG XML structure
+    # Validate SVG XML structure and bounding-box layout (zero overlaps/clipping)
     for rel in expected_files:
         if rel.endswith(".svg"):
-            root = ET.fromstring((out1 / rel).read_text(encoding="utf-8"))
+            svg_text = (out1 / rel).read_text(encoding="utf-8")
+            root = ET.fromstring(svg_text)
             assert root.tag.endswith("svg")
+            assert mod.audit_svg_layout(svg_text) == [], f"Layout issues in {rel}"
 
     # Validate all 5 LaTeX labels
     tex = (out1 / "tables.tex").read_text(encoding="utf-8")
@@ -316,3 +318,73 @@ def test_end_to_end_export_on_synthetic_fixtures_is_deterministic(tmp_path: Path
         "tab:per_task_matrix",
     ):
         assert f"\\label{{{label}}}" in tex
+
+
+def test_svg_layout_audit_zero_collisions_on_canonical_like_ties():
+    """Verify zero text overlaps, point overlaps, or clipping on tied-rate canonical values."""
+    mod = _load_exporter_module()
+    arms = [
+        {"arm_id": "01_baseline_ll", "short_label": "01 Base (L/L)", "context_mode": "baseline",
+         "n_total": 12, "official_resolved": 7, "resolution_rate": 7 / 12,
+         "mean_provider_tokens": 21521.9, "total_tokens": 258263,
+         "stages": {"planning": {"total_tokens": 30000}, "replanning": {"total_tokens": 5000},
+                    "execution": {"input_tokens": 200000, "output_tokens": 23263}}},
+        {"arm_id": "02_compact_ll", "short_label": "02 Comp (L/L)", "context_mode": "compact",
+         "n_total": 12, "official_resolved": 9, "resolution_rate": 9 / 12,
+         "mean_provider_tokens": 15543.8, "total_tokens": 186526,
+         "stages": {"planning": {"total_tokens": 25000}, "replanning": {"total_tokens": 4000},
+                    "execution": {"input_tokens": 145617, "output_tokens": 11909}}},
+        {"arm_id": "03_adaptive_ll_r3", "short_label": "03 Adap (L/L)", "context_mode": "adaptive",
+         "n_total": 12, "official_resolved": 8, "resolution_rate": 8 / 12,
+         "mean_provider_tokens": 12634.2, "total_tokens": 151610,
+         "stages": {"planning": {"total_tokens": 22000}, "replanning": {"total_tokens": 3000},
+                    "execution": {"input_tokens": 116610, "output_tokens": 10000}}},
+        {"arm_id": "04_compact_hl", "short_label": "04 Comp (H/L)", "context_mode": "compact",
+         "n_total": 12, "official_resolved": 9, "resolution_rate": 9 / 12,
+         "mean_provider_tokens": 19877.6, "total_tokens": 238531,
+         "stages": {"planning": {"total_tokens": 35000}, "replanning": {"total_tokens": 4000},
+                    "execution": {"input_tokens": 189131, "output_tokens": 10400}}},
+        {"arm_id": "05_compact_lh_r3", "short_label": "05 Comp (L/H)", "context_mode": "compact",
+         "n_total": 12, "official_resolved": 9, "resolution_rate": 9 / 12,
+         "mean_provider_tokens": 18586.4, "total_tokens": 223037,
+         "stages": {"planning": {"total_tokens": 26000}, "replanning": {"total_tokens": 3500},
+                    "execution": {"input_tokens": 156337, "output_tokens": 37200}}},
+        {"arm_id": "06_compact_hh", "short_label": "06 Comp (H/H)", "context_mode": "compact",
+         "n_total": 12, "official_resolved": 7, "resolution_rate": 7 / 12,
+         "mean_provider_tokens": 23346.1, "total_tokens": 280153,
+         "stages": {"planning": {"total_tokens": 42000}, "replanning": {"total_tokens": 6000},
+                    "execution": {"input_tokens": 189853, "output_tokens": 42300}}},
+        {"arm_id": "07_adaptive_lh", "short_label": "07 Adap (L/H)", "context_mode": "adaptive",
+         "n_total": 12, "official_resolved": 7, "resolution_rate": 7 / 12,
+         "mean_provider_tokens": 19086.4, "total_tokens": 229037,
+         "stages": {"planning": {"total_tokens": 28000}, "replanning": {"total_tokens": 4000},
+                    "execution": {"input_tokens": 162037, "output_tokens": 35000}}},
+    ]
+    b4_arms = [
+        {"arm_id": "m7e_compact_ll", "stages": {"execution": {"output_tokens": 3505}}},
+        {"arm_id": "b4_compact_hl", "stages": {"execution": {"output_tokens": 6210}}},
+        {"arm_id": "b4_compact_lh", "stages": {"execution": {"output_tokens": 92100}}},
+        {"arm_id": "b4_compact_hh", "stages": {"execution": {"output_tokens": 205000}}},
+    ]
+    paired = [
+        {"label": "02 vs 01", "group": "compaction", "resolve_delta_count": 2,
+         "mean_token_reduction_percent": 16.9, "token_reduction_percent_95_ci": [-13.7, 42.5]},
+        {"label": "03 vs 01", "group": "compaction", "resolve_delta_count": 1,
+         "mean_token_reduction_percent": 31.4, "token_reduction_percent_95_ci": [12.5, 49.8]},
+        {"label": "05 vs 02", "group": "thinking", "resolve_delta_count": 0,
+         "mean_token_reduction_percent": -18.1, "token_reduction_percent_95_ci": [-36.2, -3.1]},
+        {"label": "06 vs 02", "group": "thinking", "resolve_delta_count": -2,
+         "mean_token_reduction_percent": -60.9, "token_reduction_percent_95_ci": [-112.9, -20.2]},
+    ]
+    manifest = {
+        "canonical_paper_arms": arms,
+        "frozen_b4_contrast_arms": b4_arms,
+        "paired_comparisons": paired,
+    }
+    for name, svg in (
+        ("fig1", mod.render_fig1_pareto_svg(manifest)),
+        ("fig2", mod.render_fig2_stage_breakdown_svg(manifest)),
+        ("fig3", mod.render_fig3_paired_ci_svg(manifest)),
+        ("fig4", mod.render_fig4_exec_output_svg(manifest)),
+    ):
+        assert mod.audit_svg_layout(svg) == [], f"{name} reported layout issues"

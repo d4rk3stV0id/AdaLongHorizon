@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
+import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -953,15 +954,111 @@ def _svg_open(width: int, height: int, title: str) -> list[str]:
     ]
 
 
+def _text_bbox(
+    txt: str,
+    x: float,
+    y: float,
+    fs: float,
+    anchor: str,
+    transform: str,
+) -> tuple[float, float, float, float]:
+    """Estimate an SVG text element's axis-aligned bounding box."""
+    w = len(txt) * fs * 0.6
+    h = fs * 1.05
+    if "rotate(" in transform:
+        m = re.search(r"rotate\(([-\d.]+)", transform)
+        ang = abs(float(m.group(1))) if m else 0.0
+        if 70.0 <= ang <= 110.0:
+            return x - h / 2.0, y - w / 2.0, x + h / 2.0, y + w / 2.0
+        x0, x1 = (x - w * 0.85, x) if anchor == "end" else (x, x + w * 0.85)
+        return x0, y - fs * 0.7, x1, y + w * 0.45
+    if anchor == "middle":
+        x0, x1 = x - w / 2.0, x + w / 2.0
+    elif anchor == "end":
+        x0, x1 = x - w, x
+    else:
+        x0, x1 = x, x + w
+    return x0, y - fs * 0.85, x1, y + fs * 0.2
+
+
+def _boxes_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> bool:
+    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+
+def audit_svg_layout(svg_text: str) -> list[str]:
+    """Audit generated SVG XML for viewBox clipping, text overlaps, and text-on-point hits."""
+    root = ET.fromstring(svg_text)
+    vb = [float(v) for v in root.attrib["viewBox"].split()]
+    vx, vy, vw, vh = vb
+
+    class_sizes: dict[str, float] = {}
+    for el in root.iter():
+        if el.tag.split("}")[-1] == "style" and el.text:
+            for cls_name, size_str in re.findall(r"\.([A-Za-z0-9_-]+)\s*\{[^}]*font-size:\s*([\d.]+)px", el.text):
+                class_sizes[cls_name] = float(size_str)
+
+    texts: list[tuple[str, tuple[float, float, float, float]]] = []
+    circles: list[tuple[float, float, float, float]] = []
+
+    for el in root.iter():
+        tag = el.tag.split("}")[-1]
+        if tag == "text":
+            txt = "".join(el.itertext()).strip()
+            if not txt:
+                continue
+            x = float(el.attrib.get("x", 0.0))
+            y = float(el.attrib.get("y", 0.0))
+            if "font-size" in el.attrib:
+                fs = float(str(el.attrib["font-size"]).replace("px", ""))
+            else:
+                cls_attr = el.attrib.get("class", "")
+                fs = next((class_sizes[c] for c in cls_attr.split() if c in class_sizes), 11.5)
+            anchor = el.attrib.get("text-anchor", "start")
+            tf = el.attrib.get("transform", "")
+            texts.append((txt, _text_bbox(txt, x, y, fs, anchor, tf)))
+        elif tag == "circle":
+            cx = float(el.attrib["cx"])
+            cy = float(el.attrib["cy"])
+            r = float(el.attrib["r"])
+            circles.append((cx - r, cy - r, cx + r, cy + r))
+
+    warnings: list[str] = []
+    for txt, box in texts:
+        x0, y0, x1, y1 = box
+        if x0 < vx + 1.0 or x1 > vx + vw - 1.0 or y0 < vy + 1.0 or y1 > vy + vh - 1.0:
+            warnings.append(f"CLIP: {txt!r} box=({x0:.1f},{y0:.1f},{x1:.1f},{y1:.1f})")
+    for i in range(len(texts)):
+        t1, b1 = texts[i]
+        for j in range(i + 1, len(texts)):
+            t2, b2 = texts[j]
+            if _boxes_overlap(b1, b2):
+                warnings.append(f"TEXT-OVERLAP: {t1!r} {b1} <-> {t2!r} {b2}")
+        for cbox in circles:
+            if _boxes_overlap(b1, cbox):
+                warnings.append(f"TEXT-ON-POINT: {t1!r} {b1} <-> circle {cbox}")
+    return warnings
+
+
 def render_fig1_pareto_svg(manifest: dict[str, Any]) -> str:
     """Fig 1: Mean Provider Tokens vs Official Resolution Rate (%) with Pareto frontier."""
-    w, h = 820, 500
-    ml, mr, mt, mb = 78, 40, 74, 68
+    w, h = 860, 510
+    ml, mr, mt, mb = 78, 44, 94, 68
     pw, ph = w - ml - mr, h - mt - mb
 
     arms = manifest["canonical_paper_arms"]
-    x_min, x_max = 10000.0, 26000.0
-    y_min, y_max = 50.0, 82.0
+    tok_vals = [float(a["mean_provider_tokens"]) for a in arms if a.get("mean_provider_tokens") is not None]
+    res_vals = [100.0 * float(a["resolution_rate"]) for a in arms if a.get("resolution_rate") is not None]
+    min_tok, max_tok = (min(tok_vals), max(tok_vals)) if tok_vals else (10000.0, 26000.0)
+    min_res, max_res = (min(res_vals), max(res_vals)) if res_vals else (50.0, 82.0)
+
+    x_step = 2000 if (max_tok - min_tok) <= 16000 else 5000
+    x_min = 10000.0 if min_tok >= 10500.0 else float(math.floor((min_tok - 1500.0) / x_step) * x_step)
+    x_max = 26000.0 if max_tok <= 25000.0 else float(math.ceil((max_tok + 2500.0) / x_step) * x_step)
+    y_min = 50.0 if min_res >= 55.0 else max(0.0, float(math.floor((min_res - 12.0) / 5.0) * 5.0))
+    y_max = 82.0 if max_res <= 80.0 else float(math.ceil((max_res + 12.0) / 5.0) * 5.0)
 
     def sx(val: float) -> float:
         return ml + (val - x_min) / (x_max - x_min) * pw
@@ -973,21 +1070,46 @@ def render_fig1_pareto_svg(manifest: dict[str, Any]) -> str:
     svg.append(f'  <text x="{ml}" y="28" class="title">Figure 1: Mean Provider Tokens vs. Official Resolution Rate (7 Canonical Arms)</text>')
     svg.append(f'  <text x="{ml}" y="47" class="subtitle">SWE-bench Verified 12-task cohort (gemini-3.5-flash-lite, n=12/12, 0 warnings). Top-left is better.</text>')
 
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    circle_boxes: list[tuple[float, float, float, float]] = []
+
+    # Legend in header row (outside plot area so data points never collide with legend)
+    for idx, (m_label, col) in enumerate((("Baseline", _PALETTE["slate"]), ("Compact", _PALETTE["blue"]), ("Adaptive", _PALETTE["green"]))):
+        ox = ml + idx * 105
+        svg.append(f'  <circle cx="{ox+6}" cy="66" r="5" fill="{col}"/>')
+        svg.append(f'  <text x="{ox+16}" y="70" class="legend">{m_label}</text>')
+        circle_boxes.append((ox + 1.0, 61.0, ox + 11.0, 71.0))
+        placed_boxes.append(_text_bbox(m_label, ox + 16.0, 70.0, 11.0, "start", ""))
+
     # Gridlines
-    for xv in range(10000, 26001, 2000):
+    xv = int(x_min)
+    while xv <= int(x_max):
         x = sx(xv)
         svg.append(f'  <line x1="{x:.1f}" y1="{mt}" x2="{x:.1f}" y2="{mt+ph}" stroke="{_PALETTE["grid"]}" stroke-width="1"/>')
         svg.append(f'  <text x="{x:.1f}" y="{mt+ph+18}" text-anchor="middle" class="tick">{xv//1000}k</text>')
-    for yv in (55, 60, 65, 70, 75, 80):
-        y = sy(yv)
-        svg.append(f'  <line x1="{ml}" y1="{y:.1f}" x2="{ml+pw}" y2="{y:.1f}" stroke="{_PALETTE["grid"]}" stroke-width="1"/>')
-        svg.append(f'  <text x="{ml-10}" y="{y+4:.1f}" text-anchor="end" class="tick">{yv}%</text>')
+        xv += x_step
+
+    y_step = 5 if (y_max - y_min) <= 40 else 10
+    yv = int(math.ceil(y_min / y_step) * y_step)
+    while yv <= int(y_max):
+        if yv > y_min:
+            y = sy(yv)
+            svg.append(f'  <line x1="{ml}" y1="{y:.1f}" x2="{ml+pw}" y2="{y:.1f}" stroke="{_PALETTE["grid"]}" stroke-width="1"/>')
+            svg.append(f'  <text x="{ml-10}" y="{y+4:.1f}" text-anchor="end" class="tick">{yv}%</text>')
+        yv += y_step
 
     # Axes
     svg.append(f'  <line x1="{ml}" y1="{mt+ph}" x2="{ml+pw}" y2="{mt+ph}" stroke="{_PALETTE["ink"]}" stroke-width="1.4"/>')
     svg.append(f'  <line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt+ph}" stroke="{_PALETTE["ink"]}" stroke-width="1.4"/>')
     svg.append(f'  <text x="{ml+pw/2:.1f}" y="{h-18}" text-anchor="middle" class="axis-label">Mean Provider-Reported Tokens per Task</text>')
     svg.append(f'  <text x="22" y="{mt+ph/2:.1f}" text-anchor="middle" class="axis-label" transform="rotate(-90 22 {mt+ph/2:.1f})">Official Resolution Rate (%)</text>')
+
+    # Pre-register all arm marker circles so annotations & labels avoid every point
+    for a in arms:
+        cx = sx(a["mean_provider_tokens"])
+        cy = sy(100.0 * a["resolution_rate"])
+        r = 7.5 if a["arm_id"] in {"02_compact_ll", "03_adaptive_ll_r3"} else 6.0
+        circle_boxes.append((cx - r, cy - r, cx + r, cy + r))
 
     # Pareto frontier line (03_adaptive_ll_r3 -> 02_compact_ll)
     by_id = {a["arm_id"]: a for a in arms}
@@ -996,26 +1118,71 @@ def render_fig1_pareto_svg(manifest: dict[str, Any]) -> str:
     x3, y3 = sx(p3["mean_provider_tokens"]), sy(100.0 * p3["resolution_rate"])
     x2, y2 = sx(p2["mean_provider_tokens"]), sy(100.0 * p2["resolution_rate"])
     svg.append(f'  <line x1="{x3:.1f}" y1="{y3:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{_PALETTE["green"]}" stroke-width="2.4" stroke-dasharray="6,4"/>')
-    svg.append(f'  <text x="{(x3+x2)/2 - 12:.1f}" y="{(y3+y2)/2 - 14:.1f}" text-anchor="middle" class="annot" fill="{_PALETTE["green"]}">Pareto Frontier</text>')
+    pf_x, pf_y = max(ml + 55.0, (x3 + x2) / 2.0 - 16.0), max(mt + 12.0, (y3 + y2) / 2.0 - 16.0)
+    for cand_pf_y in (pf_y, (y3 + y2) / 2.0 + 20.0, mt + 14.0):
+        pf_box = _text_bbox("Pareto Frontier", pf_x, cand_pf_y, 10.5, "middle", "")
+        if not any(_boxes_overlap(pf_box, cbox) for cbox in circle_boxes):
+            pf_y = cand_pf_y
+            break
+    svg.append(f'  <text x="{pf_x:.1f}" y="{pf_y:.1f}" text-anchor="middle" class="annot" fill="{_PALETTE["green"]}">Pareto Frontier</text>')
+    placed_boxes.append(_text_bbox("Pareto Frontier", pf_x, pf_y, 10.5, "middle", ""))
 
     # Dominated callout box around 06_compact_hh
     p6 = by_id["06_compact_hh"]
     x6, y6 = sx(p6["mean_provider_tokens"]), sy(100.0 * p6["resolution_rate"])
     svg.append(f'  <circle cx="{x6:.1f}" cy="{y6:.1f}" r="16" fill="none" stroke="{_PALETTE["vermilion"]}" stroke-width="1.8" stroke-dasharray="3,3"/>')
-    svg.append(f'  <text x="{x6 - 18:.1f}" y="{y6 + 34:.1f}" text-anchor="middle" class="annot" fill="{_PALETTE["vermilion"]}">Strictly dominated</text>')
-    svg.append(f'  <text x="{x6 - 18:.1f}" y="{y6 + 47:.1f}" text-anchor="middle" class="tick" fill="{_PALETTE["vermilion"]}">(&gt; baseline tok, &lt; 02 resolve)</text>')
+    circle_boxes.append((x6 - 16.0, y6 - 16.0, x6 + 16.0, y6 + 16.0))
+    dom_x = min(max(x6, ml + 95.0), ml + pw - 95.0)
+    dom_y1 = min(y6 + 34.0, mt + ph - 26.0)
+    for dy_cand in (34.0, 50.0, -38.0, -54.0):
+        ty1 = y6 + dy_cand
+        ty2 = ty1 + 16.0
+        b1 = _text_bbox("Strictly dominated", dom_x, ty1, 10.5, "middle", "")
+        b2 = _text_bbox("(> baseline tok, < 02 resolve)", dom_x, ty2, 10.5, "middle", "")
+        if (
+            b1[1] >= mt
+            and b2[3] <= mt + ph - 2.0
+            and not any(_boxes_overlap(b1, c) or _boxes_overlap(b2, c) for c in circle_boxes)
+            and not any(_boxes_overlap(b1, p) or _boxes_overlap(b2, p) for p in placed_boxes)
+        ):
+            dom_y1 = ty1
+            break
+    dom_y2 = dom_y1 + 16.0
+    svg.append(f'  <text x="{dom_x:.1f}" y="{dom_y1:.1f}" text-anchor="middle" class="annot" fill="{_PALETTE["vermilion"]}">Strictly dominated</text>')
+    svg.append(f'  <text x="{dom_x:.1f}" y="{dom_y2:.1f}" text-anchor="middle" class="tick" fill="{_PALETTE["vermilion"]}">(&gt; baseline tok, &lt; 02 resolve)</text>')
+    placed_boxes.append(_text_bbox("Strictly dominated", dom_x, dom_y1, 10.5, "middle", ""))
+    placed_boxes.append(_text_bbox("(> baseline tok, < 02 resolve)", dom_x, dom_y2, 10.5, "middle", ""))
 
     mode_color = {"baseline": _PALETTE["slate"], "compact": _PALETTE["blue"], "adaptive": _PALETTE["green"]}
-    # Custom non-overlapping label offsets (dx, dy, anchor)
+    # Non-overlapping primary offsets (dx, dy, anchor) tailored for shared-rate tiers
     label_offsets = {
-        "01_baseline_ll": (0, -14, "middle"),
-        "02_compact_ll": (0, -14, "middle"),
+        "01_baseline_ll": (-14, -14, "end"),
+        "02_compact_ll": (0, -16, "middle"),
         "03_adaptive_ll_r3": (12, 4, "start"),
-        "04_compact_hl": (12, -10, "start"),
+        "04_compact_hl": (10, -16, "start"),
         "05_compact_lh_r3": (0, 22, "middle"),
-        "06_compact_hh": (0, -22, "middle"),
-        "07_adaptive_lh": (-12, 4, "end"),
+        "06_compact_hh": (4, -26, "middle"),
+        "07_adaptive_lh": (-14, 18, "end"),
     }
+    fallback_offsets: list[tuple[float, float, str]] = [
+        (0, -16, "middle"),
+        (0, 22, "middle"),
+        (12, 4, "start"),
+        (-12, 4, "end"),
+        (12, -16, "start"),
+        (-12, -16, "end"),
+        (12, 20, "start"),
+        (-12, 20, "end"),
+    ]
+    for step_y in (32, 48, 64, 80, 96):
+        fallback_offsets.extend([
+            (12, -step_y, "start"),
+            (12, step_y, "start"),
+            (0, -step_y, "middle"),
+            (0, step_y, "middle"),
+            (-12, -step_y, "end"),
+            (-12, step_y, "end"),
+        ])
 
     for a in arms:
         aid = a["arm_id"]
@@ -1027,17 +1194,30 @@ def render_fig1_pareto_svg(manifest: dict[str, Any]) -> str:
         stroke = _PALETTE["ink"] if is_pareto else "#FFFFFF"
         sw = 2.0 if is_pareto else 1.5
         svg.append(f'  <circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r}" fill="{col}" stroke="{stroke}" stroke-width="{sw}"/>')
-        dx, dy, anchor = label_offsets.get(aid, (10, -10, "start"))
-        lbl = f"{a['short_label']} ({a['official_resolved']}/12, {a['mean_provider_tokens']/1000:.1f}k)"
-        svg.append(f'  <text x="{cx+dx:.1f}" y="{cy+dy:.1f}" text-anchor="{anchor}" class="annot">{html.escape(lbl)}</text>')
 
-    # Legend
-    lx, ly = ml + 14, mt + ph - 34
-    svg.append(f'  <rect x="{lx-8}" y="{ly-14}" width="278" height="28" rx="4" fill="#F9FAFB" stroke="{_PALETTE["grid"]}"/>')
-    for idx, (m_label, col) in enumerate((("Baseline", _PALETTE["slate"]), ("Compact", _PALETTE["blue"]), ("Adaptive", _PALETTE["green"]))):
-        ox = lx + idx * 92
-        svg.append(f'  <circle cx="{ox+6}" cy="{ly}" r="5" fill="{col}"/>')
-        svg.append(f'  <text x="{ox+16}" y="{ly+4}" class="legend">{m_label}</text>')
+        denom = a.get("n_graded", a.get("n_total", 12))
+        lbl = f"{a['short_label']} ({a['official_resolved']}/{denom}, {a['mean_provider_tokens']/1000:.1f}k)"
+        primary = label_offsets.get(aid, (10, -12, "start"))
+        candidates = [primary, *fallback_offsets]
+        chosen_x, chosen_y, chosen_anchor = cx + primary[0], cy + primary[1], primary[2]
+        for dx, dy, anchor in candidates:
+            tx, ty = cx + dx, cy + dy
+            box_cand = _text_bbox(lbl, tx, ty, 10.5, anchor, "")
+            in_bounds = (
+                box_cand[0] >= ml + 2.0
+                and box_cand[2] <= w - 8.0
+                and box_cand[1] >= mt - 6.0
+                and box_cand[3] <= mt + ph - 2.0
+            )
+            hits_text = any(_boxes_overlap(box_cand, prev) for prev in placed_boxes)
+            hits_circle = any(_boxes_overlap(box_cand, cbox) for cbox in circle_boxes)
+            if in_bounds and not hits_text and not hits_circle:
+                chosen_x, chosen_y, chosen_anchor = tx, ty, anchor
+                placed_boxes.append(box_cand)
+                break
+        else:
+            placed_boxes.append(_text_bbox(lbl, chosen_x, chosen_y, 10.5, chosen_anchor, ""))
+        svg.append(f'  <text x="{chosen_x:.1f}" y="{chosen_y:.1f}" text-anchor="{chosen_anchor}" class="annot">{html.escape(lbl)}</text>')
 
     svg.append("</svg>")
     return "\n".join(svg) + "\n"
@@ -1046,13 +1226,14 @@ def render_fig1_pareto_svg(manifest: dict[str, Any]) -> str:
 def render_fig2_stage_breakdown_svg(manifest: dict[str, Any]) -> str:
     """Fig 2: Stacked bar chart of Mean Tokens per Task by stage/role across 7 arms."""
     w, h = 860, 500
-    ml, mr, mt, mb = 74, 34, 86, 86
+    ml, mr, mt, mb = 74, 34, 88, 86
     pw, ph = w - ml - mr, h - mt - mb
 
     arms = manifest["canonical_paper_arms"]
     n_arms = len(arms)
     max_mean = max(a["total_tokens"] / a["n_total"] for a in arms)
-    y_max = math.ceil(max_mean / 5000.0) * 5000.0
+    step = 1000 if max_mean < 4500 else 5000
+    y_max = float(math.ceil((max_mean * 1.12) / step) * step)
 
     def sy(val: float) -> float:
         return mt + ph - (val / y_max) * ph
@@ -1074,7 +1255,6 @@ def render_fig2_stage_breakdown_svg(manifest: dict[str, Any]) -> str:
         svg.append(f'  <text x="{lx+17}" y="68" class="legend">{lbl}</text>')
 
     # Y gridlines
-    step = 5000
     for yv in range(0, int(y_max) + 1, step):
         y = sy(yv)
         svg.append(f'  <line x1="{ml}" y1="{y:.1f}" x2="{ml+pw}" y2="{y:.1f}" stroke="{_PALETTE["grid"]}" stroke-width="1"/>')
@@ -1119,8 +1299,8 @@ def render_fig3_paired_ci_svg(manifest: dict[str, Any]) -> str:
     # Order: compaction contrasts first, then thinking-allocation contrasts
     ordered = [p for p in paired if p["group"] == "compaction"] + [p for p in paired if p["group"] == "thinking"]
     n = len(ordered)
-    w, h = 860, 120 + n * 42
-    ml, mr, mt, mb = 225, 130, 76, 56
+    w, h = 940, 120 + n * 42
+    ml, mr, mt, mb = 220, 195, 78, 56
     pw, ph = w - ml - mr, h - mt - mb
 
     all_vals = [0.0]
@@ -1139,11 +1319,17 @@ def render_fig3_paired_ci_svg(manifest: dict[str, Any]) -> str:
     svg.append(f'  <text x="24" y="28" class="title">Figure 3: Paired Mean Token Reduction (%) with 95% Bootstrap CIs</text>')
     svg.append(f'  <text x="24" y="47" class="subtitle">Positive values = fewer tokens in optimized arm (2,000 bootstrap resamples, seed 20261208, n=12 pairs).</text>')
 
-    # Legend
+    # Legend with wide spacing between label and second marker
     svg.append(f'  <circle cx="{ml}" cy="64" r="5" fill="{_PALETTE["blue"]}"/>')
     svg.append(f'  <text x="{ml+10}" y="68" class="legend">Compaction / Adaptive Contrast</text>')
-    svg.append(f'  <circle cx="{ml+220}" cy="64" r="5" fill="{_PALETTE["vermilion"]}"/>')
-    svg.append(f'  <text x="{ml+230}" y="68" class="legend">Thinking-Allocation Contrast (vs. 02_compact_ll)</text>')
+    svg.append(f'  <circle cx="{ml+260}" cy="64" r="5" fill="{_PALETTE["vermilion"]}"/>')
+    svg.append(f'  <text x="{ml+270}" y="68" class="legend">Thinking-Allocation Contrast (vs. 02_compact_ll)</text>')
+
+    row_h = ph / n
+    # Draw zebra row background bands first so gridlines and zero line stay continuous
+    for idx in range(n):
+        if idx % 2 == 0:
+            svg.append(f'  <rect x="{ml}" y="{mt+idx*row_h:.1f}" width="{pw}" height="{row_h:.1f}" fill="#F9FAFB"/>')
 
     # Vertical gridlines
     step = 20 if (x_max - x_min) > 100 else 10
@@ -1161,12 +1347,9 @@ def render_fig3_paired_ci_svg(manifest: dict[str, Any]) -> str:
     svg.append(f'  <line x1="{ml}" y1="{mt+ph}" x2="{ml+pw}" y2="{mt+ph}" stroke="{_PALETTE["ink"]}" stroke-width="1.3"/>')
     svg.append(f'  <text x="{ml+pw/2:.1f}" y="{h-14}" text-anchor="middle" class="axis-label">Paired Mean Token Reduction (%)</text>')
 
-    row_h = ph / n
     for idx, p in enumerate(ordered):
         cy = mt + (idx + 0.5) * row_h
         col = _PALETTE["blue"] if p["group"] == "compaction" else _PALETTE["vermilion"]
-        if idx % 2 == 0:
-            svg.append(f'  <rect x="{ml}" y="{mt+idx*row_h:.1f}" width="{pw}" height="{row_h:.1f}" fill="#F9FAFB"/>')
         lbl = f"{p['label']}  ({p['resolve_delta_count']:+d} res.)"
         svg.append(f'  <text x="{ml-12}" y="{cy+4:.1f}" text-anchor="end" class="annot">{html.escape(lbl)}</text>')
 
@@ -1181,7 +1364,7 @@ def render_fig3_paired_ci_svg(manifest: dict[str, Any]) -> str:
             xm = sx(mean_val)
             svg.append(f'  <circle cx="{xm:.1f}" cy="{cy:.1f}" r="5.5" fill="{col}" stroke="#FFFFFF" stroke-width="1.4"/>')
             txt = f"{mean_val:+.1f}% [{ci[0]:+.1f}, {ci[1]:+.1f}]" if ci else f"{mean_val:+.1f}%"
-            svg.append(f'  <text x="{ml+pw+8}" y="{cy+4:.1f}" class="tick">{html.escape(txt)}</text>')
+            svg.append(f'  <text x="{ml+pw+10}" y="{cy+4:.1f}" class="tick">{html.escape(txt)}</text>')
 
     svg.append("</svg>")
     return "\n".join(svg) + "\n"
@@ -1189,8 +1372,8 @@ def render_fig3_paired_ci_svg(manifest: dict[str, Any]) -> str:
 
 def render_fig4_exec_output_svg(manifest: dict[str, Any]) -> str:
     """Fig 4: Log-scale grouped bar chart of Executor Output Tokens (B4 unpinned vs Pinned)."""
-    w, h = 840, 500
-    ml, mr, mt, mb = 80, 34, 86, 76
+    w, h = 860, 510
+    ml, mr, mt, mb = 80, 34, 96, 76
     pw, ph = w - ml - mr, h - mt - mb
 
     arms_by_id = {a["arm_id"]: a for a in manifest["canonical_paper_arms"]}
@@ -1204,9 +1387,14 @@ def render_fig4_exec_output_svg(manifest: dict[str, Any]) -> str:
     ]
     b4_ll = groups[0][1]["stages"]["execution"]["output_tokens"]
     pin_ll = groups[0][2]["stages"]["execution"]["output_tokens"]
+    max_out = max(
+        max(b["stages"]["execution"]["output_tokens"], p["stages"]["execution"]["output_tokens"])
+        for _, b, p in groups
+    )
 
-    # Log10 scale from 1,000 (10^3) to 500,000 (10^5.7)
-    log_min, log_max = 3.0, 5.7
+    # Log10 scale with clean top headroom for two-line bar annotations
+    log_min = 3.0
+    log_max = max(5.85, math.log10(max(max_out, 1000) * 1.85))
 
     def sy_log(val: float) -> float:
         lv = math.log10(max(val, 1000.0))
@@ -1216,17 +1404,18 @@ def render_fig4_exec_output_svg(manifest: dict[str, Any]) -> str:
     svg.append(f'  <text x="{ml}" y="28" class="title">Figure 4: Executor Output Tokens — Unpinned (B4) vs. Schema-Pinned (paper_runs)</text>')
     svg.append(f'  <text x="{ml}" y="47" class="subtitle">Log10 scale with exact token counts and amplification multipliers relative to each regime\'s L/L arm.</text>')
 
-    # Legend
+    # Legend with wide spacing
     svg.append(f'  <rect x="{ml}" y="58" width="12" height="12" rx="2" fill="{_PALETTE["vermilion"]}"/>')
     svg.append(f'  <text x="{ml+17}" y="68" class="legend">Frozen B4 (unpinned, 97d9348 / d675edf)</text>')
-    svg.append(f'  <rect x="{ml+285}" y="58" width="12" height="12" rx="2" fill="{_PALETTE["blue"]}"/>')
-    svg.append(f'  <text x="{ml+302}" y="68" class="legend">Stabilized paper_runs (schema-pinned, c06ebd2)</text>')
+    svg.append(f'  <rect x="{ml+315}" y="58" width="12" height="12" rx="2" fill="{_PALETTE["blue"]}"/>')
+    svg.append(f'  <text x="{ml+332}" y="68" class="legend">Stabilized paper_runs (schema-pinned, c06ebd2)</text>')
 
     # Log ticks
     for yv, lbl in ((1000, "1k"), (3000, "3k"), (10000, "10k"), (30000, "30k"), (100000, "100k"), (300000, "300k")):
-        y = sy_log(yv)
-        svg.append(f'  <line x1="{ml}" y1="{y:.1f}" x2="{ml+pw}" y2="{y:.1f}" stroke="{_PALETTE["grid"]}" stroke-width="1"/>')
-        svg.append(f'  <text x="{ml-10}" y="{y+4:.1f}" text-anchor="end" class="tick">{lbl}</text>')
+        if math.log10(yv) <= log_max:
+            y = sy_log(yv)
+            svg.append(f'  <line x1="{ml}" y1="{y:.1f}" x2="{ml+pw}" y2="{y:.1f}" stroke="{_PALETTE["grid"]}" stroke-width="1"/>')
+            svg.append(f'  <text x="{ml-10}" y="{y+4:.1f}" text-anchor="end" class="tick">{lbl}</text>')
 
     svg.append(f'  <line x1="{ml}" y1="{mt+ph}" x2="{ml+pw}" y2="{mt+ph}" stroke="{_PALETTE["ink"]}" stroke-width="1.4"/>')
     svg.append(f'  <line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt+ph}" stroke="{_PALETTE["ink"]}" stroke-width="1.4"/>')
@@ -1235,7 +1424,7 @@ def render_fig4_exec_output_svg(manifest: dict[str, Any]) -> str:
 
     slot = pw / len(groups)
     bar_w = 54.0
-    gap = 12.0
+    gap = 16.0
     for idx, (pe, b4_m, pin_m) in enumerate(groups):
         cx = ml + (idx + 0.5) * slot
         b4_out = b4_m["stages"]["execution"]["output_tokens"]
@@ -1243,18 +1432,18 @@ def render_fig4_exec_output_svg(manifest: dict[str, Any]) -> str:
         b4_mult = b4_out / b4_ll if b4_ll else 0.0
         pin_mult = pin_out / pin_ll if pin_ll else 0.0
 
-        # B4 bar (left)
+        # B4 bar (left) — 16px vertical spacing between token count and multiplier
         x1 = cx - gap / 2.0 - bar_w
         y1 = sy_log(b4_out)
         svg.append(f'  <rect x="{x1:.1f}" y="{y1:.1f}" width="{bar_w:.1f}" height="{mt+ph-y1:.1f}" rx="2" fill="{_PALETTE["vermilion"]}"/>')
-        svg.append(f'  <text x="{x1+bar_w/2:.1f}" y="{y1-17:.1f}" text-anchor="middle" class="annot" fill="{_PALETTE["vermilion"]}">{b4_out/1000:.1f}k</text>')
+        svg.append(f'  <text x="{x1+bar_w/2:.1f}" y="{y1-21:.1f}" text-anchor="middle" class="annot" fill="{_PALETTE["vermilion"]}">{b4_out/1000:.1f}k</text>')
         svg.append(f'  <text x="{x1+bar_w/2:.1f}" y="{y1-5:.1f}" text-anchor="middle" class="tick" fill="{_PALETTE["vermilion"]}">({b4_mult:.1f}x)</text>')
 
-        # Pinned bar (right)
+        # Pinned bar (right) — 16px vertical spacing between token count and multiplier
         x2 = cx + gap / 2.0
         y2 = sy_log(pin_out)
         svg.append(f'  <rect x="{x2:.1f}" y="{y2:.1f}" width="{bar_w:.1f}" height="{mt+ph-y2:.1f}" rx="2" fill="{_PALETTE["blue"]}"/>')
-        svg.append(f'  <text x="{x2+bar_w/2:.1f}" y="{y2-17:.1f}" text-anchor="middle" class="annot" fill="{_PALETTE["blue"]}">{pin_out/1000:.1f}k</text>')
+        svg.append(f'  <text x="{x2+bar_w/2:.1f}" y="{y2-21:.1f}" text-anchor="middle" class="annot" fill="{_PALETTE["blue"]}">{pin_out/1000:.1f}k</text>')
         svg.append(f'  <text x="{x2+bar_w/2:.1f}" y="{y2-5:.1f}" text-anchor="middle" class="tick" fill="{_PALETTE["blue"]}">({pin_mult:.1f}x)</text>')
 
         svg.append(f'  <text x="{cx:.1f}" y="{mt+ph+22}" text-anchor="middle" class="axis-label">{pe}</text>')
@@ -1305,7 +1494,8 @@ def render_readme(manifest: dict[str, Any]) -> str:
             "## LaTeX Notes",
             "",
             "- Include `\\usepackage{booktabs}` for `tables.tex`.",
-            "- Include `\\usepackage{graphicx}` (or `\\usepackage{svg}` / convert SVG to PDF via Inkscape or CairoSVG) when embedding `figures/*.svg`.",
+            "- Include `\\usepackage{svg}` and embed vector figures directly via `\\includesvg[width=\\linewidth]{figures/fig1_pareto_tokens_vs_resolve}` (requires `--shell-escape` with local Inkscape), or convert `figures/*.svg` to PDF offline via Inkscape (`inkscape fig.svg --export-type=pdf`) or Overleaf before compiling with `\\includegraphics`.",
+            "- This environment ships clean vector SVGs (`cairosvg`, `svglib`, and `inkscape` are not installed locally, so no rasterized PDF fallback is generated).",
             "",
         ]
     )
