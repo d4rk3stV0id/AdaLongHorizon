@@ -16,6 +16,7 @@ gemini = ["google-genai>=2.0.0"]
 
 [project.scripts]
 ada-agent = "agent.__main__:main"
+ada-cli = "agent.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["agent*"]
