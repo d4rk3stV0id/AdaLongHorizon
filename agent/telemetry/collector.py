@@ -7,7 +7,7 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from ..models import RunEvent, utc_now
@@ -23,7 +23,8 @@ class TelemetryCollector:
     SCHEMA_VERSION = 1
 
     def __init__(self, state_root: str | Path, task_id: str, execution_id: str | None = None,
-                 metadata: dict[str, Any] | None = None):
+                 metadata: dict[str, Any] | None = None,
+                 on_event: Callable[[RunEvent], None] | None = None):
         self.state_root = Path(state_root)
         self.task_id = task_id
         self.execution_id = execution_id or uuid4().hex
@@ -35,6 +36,7 @@ class TelemetryCollector:
         self.sequence_number = 0
         self.incomplete = False
         self.errors: list[str] = []
+        self._on_event = on_event
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             self.sequence_number = self._last_sequence()
@@ -60,10 +62,15 @@ class TelemetryCollector:
                 stream.flush()
                 os.fsync(stream.fileno())
             self.sequence_number += 1
-            return event
         except Exception as exc:
             self._fail(exc)
             return None
+        if self._on_event is not None:
+            try:
+                self._on_event(event)
+            except Exception:
+                pass
+        return event
 
     def _last_sequence(self) -> int:
         if not self.path.exists():

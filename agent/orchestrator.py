@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 import sys
 from time import perf_counter
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from .errors import ActionValidationError, BudgetExceeded
@@ -82,8 +82,14 @@ def _effective_role_config(config: AgentConfig, role: str) -> tuple[str, str | b
 
 
 class Orchestrator:
-    def __init__(self, config: AgentConfig, provider=None):
+    def __init__(
+        self,
+        config: AgentConfig,
+        provider=None,
+        on_event: Callable[[RunEvent], None] | None = None,
+    ):
         self.config = config
+        self._on_event = on_event
         self.repository = RepositoryAdapter(
             config.workspace,
             max_file_bytes=config.max_file_bytes,
@@ -154,12 +160,15 @@ class Orchestrator:
         prior_round_feedback: str | None = None,
         modified_files_summary: list[str] | None = None,
         prior_round_diff_summary: str | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
     ) -> tuple[TaskState, ObservationBundle]:
         task_id = uuid4().hex
         created_telemetry = telemetry is None
+        callback = on_event if on_event is not None else self._on_event
         collector = telemetry or TelemetryCollector(
             self.store.root, persistent_state.task_id if persistent_state is not None else task_id,
             metadata=_provider_metadata(self.config),
+            on_event=callback,
         )
         if created_telemetry:
             collector.emit("execution_started", {"provider": self.config.provider,
@@ -621,9 +630,13 @@ class Orchestrator:
         snapshot = self.repository.inspect()
         recovery_id = repository_identity(snapshot.root, snapshot.baseline_commit)
         checkpoint, _ = self.store.load_recovery_checkpoint(task_id, recovery_id)
-        telemetry = TelemetryCollector(self.store.root, checkpoint.persistent_task_id or task_id,
+        telemetry = TelemetryCollector(
+            self.store.root,
+            checkpoint.persistent_task_id or task_id,
             execution_id=checkpoint.telemetry_execution_id,
-            metadata=_provider_metadata(self.config))
+            metadata=_provider_metadata(self.config),
+            on_event=self._on_event,
+        )
         telemetry.emit("recovery_started", {"runtime_task_id": task_id})
         started = perf_counter()
         try:
@@ -687,15 +700,22 @@ class Orchestrator:
         )
 
     def run_persistent(
-        self, issue: IssueSpec, budget: BudgetLedger | None = None,
+        self,
+        issue: IssueSpec,
+        budget: BudgetLedger | None = None,
+        on_event: Callable[[RunEvent], None] | None = None,
     ) -> tuple[PersistentTaskState, list[tuple[TaskState, ObservationBundle]]]:
         """Create durable progress, then run the explicit bounded M3 MEA loop."""
         task_id = uuid4().hex
         with self.store.task_lock(task_id):
-            return self._run_persistent_with_ownership(issue, budget, task_id)
+            return self._run_persistent_with_ownership(issue, budget, task_id, on_event=on_event)
 
     def _run_persistent_with_ownership(
-        self, issue: IssueSpec, budget: BudgetLedger | None, task_id: str,
+        self,
+        issue: IssueSpec,
+        budget: BudgetLedger | None,
+        task_id: str,
+        on_event: Callable[[RunEvent], None] | None = None,
     ) -> tuple[PersistentTaskState, list[tuple[TaskState, ObservationBundle]]]:
         run_started = perf_counter()
         self.last_run_trace = None
@@ -704,8 +724,13 @@ class Orchestrator:
             max_token_estimate=self.config.max_token_estimate,
         )
         run_id = uuid4().hex
-        telemetry = TelemetryCollector(self.store.root, task_id,
-            metadata=_provider_metadata(self.config))
+        callback = on_event if on_event is not None else self._on_event
+        telemetry = TelemetryCollector(
+            self.store.root,
+            task_id,
+            metadata=_provider_metadata(self.config),
+            on_event=callback,
+        )
         telemetry.emit("execution_started", {"provider": self.config.provider})
         progress = create_progress_state(task_id, issue)
         self.store.save_progress(progress)

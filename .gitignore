@@ -63,7 +63,7 @@ ada-demo-*/
 
 
 # Sensitive / non-repo docs
-temp_docs/
+docs/
 
 # OS
 Thumbs.db
